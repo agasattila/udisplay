@@ -12,7 +12,8 @@
  *
  * Like udisplay-gen, it rejects documents with more than kMaxWidgets
  * widgets or with a widget nested deeper than kMaxWidgetNestingDepth
- * (WidgetDef.h).
+ * (WidgetDef.h), and any name (widget, item or theme key) that isn't a
+ * lowercase snake_case identifier, ^[a-z][a-z0-9_]*$ (issue #75).
  *
  * Device name and version are returned via out-parameters.
  */

@@ -2990,10 +2990,79 @@ private slots:
         QCOMPARE(right->widgetId, uint8_t(0x13));
     }
 
-    /* Only a key containing '.' (which the schema rejects) can still make
-     * two widgets resolve to one ID path — a hard parse failure, never two
-     * widgets sharing one protocol ID. */
-    void duplicateIdPath_dottedKey_failsParse()
+    /* Issue #75: every name that isn't lowercase snake_case is an Error
+     * diagnostic placed on the map that holds it (owning widget path +
+     * "widgets"/"items"/"style"); the first one is the error string. The
+     * exact text is pinned by name_pattern_fixtures
+     * (test_widget_id_golden_fixtures.cpp). */
+    void badNames_listedAsDiagnosticsOnTheirMap()
+    {
+        const char* yaml =
+            "style:\n"
+            "  Dark:\n"
+            "    text: \"#ffffff\"\n"
+            "widgets:\n"
+            "  panel:\n"
+            "    type: row\n"
+            "    widgets:\n"
+            "      Kid:\n"
+            "        type: led\n"
+            "  mode:\n"
+            "    type: dropdown\n"
+            "    items:\n"
+            "      auto: \"Auto\"\n"
+            "      Manual: \"Manual\"\n";
+        YamlParser p;
+        QList<WidgetDef> widgets;
+        QString name, version;
+        QVERIFY(!p.parse(yaml, widgets, name, version));
+        QVERIFY(widgets.isEmpty());
+        QVERIFY(p.errorString().startsWith(
+            QStringLiteral("line 2, column 3: theme name 'Dark' must be lowercase snake_case")));
+        const auto diags = p.diagnostics();
+        QCOMPARE(diags.size(), 3);
+        QCOMPARE(diags[0].widgetKey, QString());
+        QCOMPARE(diags[0].field, QStringLiteral("style"));
+        QCOMPARE(diags[1].widgetKey, QStringLiteral("panel"));
+        QCOMPARE(diags[1].field, QStringLiteral("widgets"));
+        QVERIFY(diags[1].message.contains(QStringLiteral("widget name 'Kid'")));
+        QCOMPARE(diags[2].widgetKey, QStringLiteral("mode"));
+        QCOMPARE(diags[2].field, QStringLiteral("items"));
+        QVERIFY(diags[2].message.contains(QStringLiteral("item name 'Manual'")));
+    }
+
+    /* A map of bad scalar entries (which don't count toward kMaxWidgets),
+     * aliased under many rows and a dropdown: the diagnostics hold each
+     * name once as a widget and once as an item, never once per row.
+     * nameErrors() skips a map it already checked (NameWalk), so the
+     * walk stays linear; this pins the result, not the memory use. */
+    void badNames_aliasedMapCheckedOnce()
+    {
+        const int keys = 2000;
+        std::string yaml = "widgets:\n  r0:\n    type: row\n    widgets: &bad\n";
+        for (int i = 0; i < keys; ++i)
+            yaml += "      B" + std::to_string(i) + ": 0\n";
+        for (int r = 1; r < 200; ++r)
+            yaml += "  r" + std::to_string(r) + ":\n    type: row\n    widgets: *bad\n";
+        yaml += "  dd:\n    type: dropdown\n    items: *bad\n";
+        YamlParser p;
+        QList<WidgetDef> widgets;
+        QString name, version;
+        QVERIFY(!p.parse(QByteArray::fromStdString(yaml), widgets, name, version));
+        const auto diags = p.diagnostics();
+        QCOMPARE(diags.size(), 2 * keys);
+        int items = 0;
+        for (const auto& d : diags)
+            items += d.field == QStringLiteral("items") ? 1 : 0;
+        QCOMPARE(items, keys);
+    }
+
+    /* A key containing '.' could make two widgets resolve to one ID path
+     * (`a.b` beside container `a` with child `b`). The name check rejects
+     * it first (issue #75), so parse() never reaches its duplicate-ID-path
+     * backstop: a hard parse failure, never two widgets sharing one
+     * protocol ID. */
+    void dottedKey_rejectedAsName()
     {
         const char* yaml =
             "widgets:\n"
@@ -3008,7 +3077,10 @@ private slots:
         QList<WidgetDef> widgets;
         QString name, version;
         QVERIFY(!p.parse(yaml, widgets, name, version));
-        QVERIFY(p.errorString().contains(QStringLiteral("'a.b'")));
+        QCOMPARE(p.errorString(),
+                 QStringLiteral("line 7, column 3: widget name 'a.b' must be lowercase "
+                                "snake_case: a letter a-z, then letters a-z, digits or "
+                                "underscores"));
     }
 
     /* `namespace:` only shapes udisplay-gen's generated identifiers: wire

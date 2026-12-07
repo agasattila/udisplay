@@ -168,6 +168,45 @@ private slots:
         }
     }
 
+    /* name_pattern_fixtures: names that aren't lowercase snake_case
+     * (issue #75), the cases udisplay-gen's validate() checks
+     * (test_vectors.py). The first of udisplay-gen's errors, verbatim, is
+     * the error string; all of them, in order, are Error diagnostics. */
+    void namePatternFixtures_matchCodegen()
+    {
+        QFile f(QStringLiteral(UDISPLAY_PROTOCOL_VECTORS_JSON));
+        QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(f.errorString()));
+        const QJsonObject cases = QJsonDocument::fromJson(f.readAll()).object()
+            .value(QStringLiteral("name_pattern_fixtures")).toObject()
+            .value(QStringLiteral("cases")).toObject();
+        QVERIFY2(!cases.isEmpty(), "name_pattern_fixtures.cases must not be empty");
+
+        for (auto it = cases.begin(); it != cases.end(); ++it) {
+            const QJsonObject c = it.value().toObject();
+            const QJsonArray errors = c.value(QStringLiteral("errors")).toArray();
+            YamlParser p;
+            QList<WidgetDef> widgets;
+            QString name, version;
+            const bool ok = p.parse(c.value(QStringLiteral("yaml")).toString().toUtf8(),
+                                    widgets, name, version);
+            if (errors.isEmpty()) {
+                QVERIFY2(ok, qPrintable(it.key() + ": " + p.errorString()));
+                continue;
+            }
+            QVERIFY2(!ok, qPrintable(it.key() + ": parsed, expected a name error"));
+            QCOMPARE(p.errorString(), errors.first().toString());
+            QStringList diagnosed;
+            for (const auto& d : p.diagnostics()) {
+                QVERIFY2(d.severity == YamlParser::Severity::Error, qPrintable(it.key()));
+                diagnosed << d.message;
+            }
+            QStringList expected;
+            for (const auto& e : errors)
+                expected << e.toString();
+            QCOMPARE(diagnosed, expected);
+        }
+    }
+
 private:
     /* Every case of `group` in protocol_vectors.json: a null `error` must
      * parse, anything else must fail with exactly that error. */
