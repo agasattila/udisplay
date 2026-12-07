@@ -132,6 +132,21 @@ class TestMappingKeyFixtures(TestNestingDepthFixtures):
     the client's mappingKeyError()."""
     fixtures = "mapping_key_fixtures"
 
+
+class TestNamePatternFixtures:
+    """Names that aren't lowercase snake_case (issue #75): validate reports
+    every one, verbatim; the client (test_widget_id_golden_fixtures.cpp)
+    reports the first and lists them all as diagnostics."""
+    def test_fixtures_match_validate(self, vectors):
+        import yaml as pyyaml
+        cases = vectors["name_pattern_fixtures"]["cases"]
+        assert any(c["errors"] for c in cases.values())
+        assert any(not c["errors"] for c in cases.values())
+        for name, case in cases.items():
+            doc = pyyaml.safe_load(case["yaml"])
+            errors = validate(doc, yaml_text=case["yaml"])
+            assert errors == [f"  {e}" for e in case["errors"]], name
+
 # ── Message encoding vectors ──────────────────────────────────────────────────
 
 def _bytes(vec: dict) -> bytes:

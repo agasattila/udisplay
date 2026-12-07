@@ -8,6 +8,7 @@ Schema validation (JSON Schema) + semantic checks not expressible in schema.
 from __future__ import annotations
 
 import json
+import re
 import pathlib
 
 import jsonschema
@@ -165,6 +166,93 @@ def mapping_key_error(yaml_text: str) -> str | None:
 _resolver = yaml.resolver.Resolver()
 
 
+# What propertyNames in udisplay.schema.json allows for every name map: a
+# lowercase snake_case identifier. ASCII only ([a-z] on a str is), and
+# fullmatch, not the schema's `^...$` through re.search: `$` also matches
+# before a final "\n", so "lamp\n" would pass (issue #75).
+_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
+
+# button-group and dropdown are the widget types whose `items:` keys are
+# names (button-group items get widget IDs, dropdown items get enumerators).
+_ITEM_NAME_TYPES = ("button-group", "dropdown")
+
+
+def _shown_name(name: str) -> str:
+    """A name as name errors print it: control characters escaped, so a
+    "lamp\\n" key doesn't split the message. YamlParser.cpp shownName()
+    escapes the same characters the same way."""
+    out = []
+    for c in name:
+        if c == "\n":
+            out.append("\\n")
+        elif c == "\t":
+            out.append("\\t")
+        elif ord(c) < 0x20 or ord(c) == 0x7F:
+            out.append(f"\\x{ord(c):02x}")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def name_errors(yaml_text: str) -> list[str]:
+    """The error text for every name that isn't a lowercase snake_case
+    identifier (`^[a-z][a-z0-9_]*$`), sorted by position, or [] if every
+    name is one (issue #75). Names are the keys of the schema's six name
+    maps: every `widgets:` map (top level, row/grid/section, button face,
+    dpad), the `items:` of a button-group or dropdown, and the theme names
+    under the top-level `style:`. udisplay-client's YamlParser.cpp
+    nameErrors() walks the same maps and reports the same text, verbatim.
+
+    Follows the same edges as widget_limit_error() (every `widgets:` map of
+    a widget that is a mapping, whatever its type), so run it only after
+    that check passed: the recursion is then at most MAX_NESTING_DEPTH
+    deep. A map an alias repeats is checked once, so its names are
+    reported once and the walk is linear in the document's size."""
+    root = yaml.compose(yaml_text)
+    if not isinstance(root, yaml.MappingNode):
+        return []
+    found: list[tuple[int, int, str]] = []
+    # An alias is the same node object: each map is checked (and walked)
+    # once, so a map aliased many times costs once, not once per alias.
+    seen: set[tuple[int, str]] = set()
+
+    def value_of(node: yaml.MappingNode, key: str):
+        for key_node, value_node in node.value:
+            if key_node.value == key:
+                return value_node
+        return None
+
+    def check(node, kind: str) -> list[yaml.Node]:
+        """Checks the keys of mapping `node`; returns its values."""
+        if not isinstance(node, yaml.MappingNode) or (id(node), kind) in seen:
+            return []
+        seen.add((id(node), kind))
+        for key_node, _ in node.value:
+            name = key_node.value
+            if not _NAME_RE.fullmatch(name):
+                mark = key_node.start_mark
+                found.append((mark.line, mark.column,
+                              f"line {mark.line + 1}, column {mark.column + 1}: "
+                              f"{kind} name '{_shown_name(name)}' must be "
+                              f"lowercase snake_case: a letter a-z, then letters "
+                              f"a-z, digits or underscores"))
+        return [value_node for _, value_node in node.value]
+
+    def walk_widgets(node) -> None:
+        for widget in check(node, "widget"):
+            if not isinstance(widget, yaml.MappingNode):
+                continue
+            walk_widgets(value_of(widget, "widgets"))
+            type_node = value_of(widget, "type")
+            if (isinstance(type_node, yaml.ScalarNode)
+                    and type_node.value in _ITEM_NAME_TYPES):
+                check(value_of(widget, "items"), "item")
+
+    walk_widgets(value_of(root, "widgets"))
+    check(value_of(root, "style"), "theme")
+    return [message for _, _, message in sorted(found)]
+
+
 def _yaml_line_map(yaml_text: str) -> dict[str, int]:
     """Build a map from dot-paths to 1-based line numbers using YAML's CST."""
     def walk(node: yaml.Node, prefix: str) -> dict[str, int]:
@@ -200,6 +288,27 @@ def _find_matching_branch_errors(oneOf_error: jsonschema.ValidationError,
     return []
 
 
+def _end_anchored(pattern: str) -> str:
+    """`pattern` with a final `$` made `\\Z`. Every schema pattern is written
+    `^...$`, which in JSON Schema's ECMA-262 dialect matches the whole
+    string; in Python's re, `$` also matches before a final "\\n", so
+    "lamp\\n" or "#ff0000\\n" would pass (issue #75)."""
+    if pattern.endswith("$") and not pattern.endswith("\\$"):
+        return pattern[:-1] + r"\Z"
+    return pattern
+
+
+def _pattern(validator, pattern: str, instance, schema):
+    """jsonschema's `pattern` keyword, with _end_anchored() patterns."""
+    if validator.is_type(instance, "string") and not re.search(
+            _end_anchored(pattern), instance):
+        yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
+_Validator = jsonschema.validators.extend(jsonschema.Draft7Validator,
+                                          {"pattern": _pattern})
+
+
 def schema_errors(doc: dict, schema: dict,
                   line_map: dict[str, int] | None = None) -> list[str]:
     """
@@ -210,7 +319,7 @@ def schema_errors(doc: dict, schema: dict,
     if line_map is None:
         line_map = {}
     errors: list[str] = []
-    validator = jsonschema.Draft7Validator(schema)
+    validator = _Validator(schema)
 
     for error in sorted(validator.iter_errors(doc), key=lambda e: list(e.path)):
         path = ".".join(str(p) for p in error.path) if error.path else "(root)"
@@ -386,7 +495,11 @@ def validate(doc: dict, schema: dict | None = None,
     (widget_ids.py widget_limit_error()), is the only error reported: the
     line map, the schema check and the semantic checks all recurse once per
     nesting level and visit every widget a YAML alias expands to, so they
-    run only on a document known to be small and shallow enough."""
+    run only on a document known to be small and shallow enough.
+    Then names that aren't lowercase snake_case identifiers (name_errors())
+    are the only errors reported, every one of them, each with its line
+    and column: generated identifiers derive from names, and the client
+    reports the same text."""
     if yaml_text:
         key_error = mapping_key_error(yaml_text)
         if key_error:
@@ -395,6 +508,12 @@ def validate(doc: dict, schema: dict | None = None,
     limit_error = widget_limit_error(widgets)
     if limit_error:
         return [f"  {limit_error}"]
+    # Only with a widgets map: the client reports a missing or invalid one
+    # before it checks any name, theme names included.
+    if yaml_text and isinstance(widgets, dict):
+        bad_names = name_errors(yaml_text)
+        if bad_names:
+            return [f"  {e}" for e in bad_names]
     if schema is None:
         schema = load_schema()
     line_map = _yaml_line_map(yaml_text) if yaml_text else {}

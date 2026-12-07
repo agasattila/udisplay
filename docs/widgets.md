@@ -93,6 +93,12 @@ error.
 ### `widgets` block
 
 - Keys must be **lowercase snake_case** identifiers matching `^[a-z][a-z0-9_]*$`
+  (the whole key: no uppercase, `-`, `.`, non-ASCII letters, or a trailing
+  newline in a quoted key). The same rule covers every name map: nested
+  `widgets:` maps, button-group and dropdown `items:`, and theme names under
+  `style:`. `udisplay-gen validate` and the client both reject any other
+  name, by line and column; validate lists every bad name, the client
+  reports the first and lists all of them in its diagnostics
 - At least one widget is required
 - Maximum **240 widgets** per device (IDs `0x10`–`0xFF`), containers,
   decorations and button-group items included. `udisplay-gen validate` and
