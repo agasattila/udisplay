@@ -294,7 +294,7 @@ void BootstrapManager::handleStateUpdate(const QByteArray& msg)
     if (type == Proto::MSG_STATE_UPDATE) {
         Proto::StateUpdateData data{};
         if (!Proto::parseStateUpdate(msg, data)) {
-            qWarning("BootstrapManager: STATE_UPDATE dropped (malformed or reserved widget_id)");
+            qWarning("BootstrapManager: STATE_UPDATE dropped (malformed, non-finite float or reserved widget_id)");
             return;
         }
         emit stateUpdateData(data);

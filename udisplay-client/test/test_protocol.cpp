@@ -444,6 +444,27 @@ private slots:
         QVERIFY(!Proto::parseStateUpdate(msg, data));
     }
 
+    /* float32 values on the wire are finite: a NaN/±Inf STATE_UPDATE is
+     * malformed and dropped, so the widget keeps its last value
+     * (TODO-062). The encodings next to them still parse. */
+    void parse_StateUpdate_NonFiniteFloat32Rejected()
+    {
+        for (const char* hex : { "30 10 01 00 00 c0 7f",     /* quiet NaN */
+                                 "30 10 01 01 00 80 7f",     /* signaling NaN */
+                                 "30 10 01 ff ff ff ff",     /* -NaN, all bits */
+                                 "30 10 01 00 00 80 7f",     /* +Inf */
+                                 "30 10 01 00 00 80 ff" }) { /* -Inf */
+            Proto::StateUpdateData data{};
+            QVERIFY2(!Proto::parseStateUpdate(fromHex(hex), data), hex);
+        }
+        for (const char* hex : { "30 10 01 ff ff 7f 7f",     /* FLT_MAX */
+                                 "30 10 01 ff ff 7f ff",     /* -FLT_MAX */
+                                 "30 10 01 00 00 00 80" }) { /* -0.0 */
+            Proto::StateUpdateData data{};
+            QVERIFY2(Proto::parseStateUpdate(fromHex(hex), data), hex);
+        }
+    }
+
     void parse_StateUpdate_SystemWidgetId()
     {
         /* widget_id=0x00 is system-reserved; must be rejected */

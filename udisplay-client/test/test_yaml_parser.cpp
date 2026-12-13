@@ -13,6 +13,7 @@
 #include <QtTest>
 #include "YamlParser.h"
 #include "WidgetDef.h"
+#include <limits>
 
 /* ── Test YAML payloads ──────────────────────────────────────────────────── */
 
@@ -2188,6 +2189,58 @@ private slots:
         for (const auto& d : p.diagnostics())
             if (d.field == QStringLiteral("step")) hasWarning = true;
         QVERIFY(hasWarning);
+    }
+
+    /* min/max/step become float32 SLIDER_CHANGE values: a non-finite
+     * one, or one past FLT_MAX, fails the parse like udisplay-gen's
+     * validate (TODO-062). .nan would otherwise pass every comparison. */
+    void sliderNumberOutsideFloat32_fails_data()
+    {
+        QTest::addColumn<QString>("field");
+        QTest::addColumn<QString>("value");
+        QTest::newRow("min nan")   << "min"  << ".nan";
+        QTest::newRow("max inf")   << "max"  << ".inf";
+        QTest::newRow("min -inf")  << "min"  << "-.inf";
+        QTest::newRow("max 1e39")  << "max"  << "1.0e+39";
+        QTest::newRow("min -1e39") << "min"  << "-1.0e+39";
+        QTest::newRow("step nan")  << "step" << ".nan";
+        QTest::newRow("step inf")  << "step" << ".inf";
+    }
+
+    void sliderNumberOutsideFloat32_fails()
+    {
+        QFETCH(QString, field);
+        QFETCH(QString, value);
+        QString yaml = QStringLiteral("widgets:\n  s:\n    type: slider\n");
+        for (const char* f : { "min", "max", "step" }) {
+            const QString v = field == QLatin1String(f) ? value
+                            : QLatin1String(f) == QLatin1String("max") ? QStringLiteral("10")
+                            : QStringLiteral("1");
+            yaml += QStringLiteral("    %1: %2\n").arg(QLatin1String(f), v);
+        }
+        YamlParser p;
+        QList<WidgetDef> widgets;
+        QString name, version;
+        QVERIFY(!p.parse(yaml.toUtf8(), widgets, name, version));
+        QCOMPARE(p.errorString(),
+                 QStringLiteral("[s.%1] slider %1 must be a finite number within "
+                                "float32 range; got %2").arg(field, value));
+    }
+
+    void sliderFloat32Extremes_parse()
+    {
+        const char* yaml =
+            "widgets:\n"
+            "  s:\n"
+            "    type: slider\n"
+            "    min: -3.4028234663852886e+38\n"
+            "    max: 3.4028234663852886e+38\n";
+        YamlParser p;
+        QList<WidgetDef> widgets;
+        QString name, version;
+        QVERIFY2(p.parse(yaml, widgets, name, version), qPrintable(p.errorString()));
+        QCOMPARE(widgets[0].props[QStringLiteral("max")].toDouble(),
+                 double(std::numeric_limits<float>::max()));
     }
 
     void sliderMaxBelowMin_warns()

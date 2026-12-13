@@ -148,6 +148,41 @@ def test_slider_min_equals_max():
     assert errors
 
 
+FLT32_MAX = 3.4028234663852886e38
+
+
+@pytest.mark.parametrize("field, value", [
+    ("min", float("nan")), ("max", float("inf")), ("min", float("-inf")),
+    ("max", 3.5e38), ("min", -3.5e38), ("max", 10 ** 40),
+    ("step", float("nan")), ("step", float("inf")),
+])
+def test_slider_number_outside_float32_rejected(field, value):
+    """TODO-062: min/max/step travel as float32 SLIDER_CHANGE values, so
+    each must be finite and within float32 range (the client's YamlParser
+    rejects the same). NaN would otherwise pass min < max unnoticed."""
+    widget = {"type": "slider", "min": 0, "max": 10, field: value}
+    doc = {"device": {"name": "x"}, "widgets": {"s": widget}}
+    assert semantic_errors(doc) == [
+        f"  widgets.s: slider `{field}` ({value}) must be a finite number "
+        f"within float32 range"
+    ]
+
+
+def test_slider_float32_extremes_accepted():
+    doc = {"device": {"name": "x"}, "widgets": {"s": {
+        "type": "slider", "min": -FLT32_MAX, "max": FLT32_MAX, "step": FLT32_MAX}}}
+    assert semantic_errors(doc) == []
+
+
+def test_slider_yaml_nan_and_inf_rejected():
+    """The YAML spellings PyYAML reads as non-finite floats."""
+    text = ("device: {name: x}\nwidgets:\n  s:\n    type: slider\n"
+            "    min: .nan\n    max: .inf\n")
+    errors = validate(parse_yaml_text(text), SCHEMA, yaml_text=text)
+    assert any("slider `min` (nan)" in e for e in errors)
+    assert any("slider `max` (inf)" in e for e in errors)
+
+
 def test_dpad_missing_position():
     doc = {
         "device": {"name": "x"},
