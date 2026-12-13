@@ -271,6 +271,16 @@ as a fabricated `0` (off / first item) in both runtimes; drop those the same
 way.
 **Why:** Found by the Claude and Codex adversarial reviews of the TODO-058
 fix (2026-10-09).
+**Status:** ✅ DONE — issue #61. A float32 on the wire is always finite, in
+both directions. (1) `validate.py` and `YamlParser` reject a slider
+`min`/`max`/`step` that is non-finite or past FLT_MAX, and
+`DeviceController::sendSliderChange` drops NaN and clamps to ±FLT_MAX before
+narrowing. (2) `udisplay_send_float`/`send_float` don't send NaN/±Inf (the
+MicroPython one also drops values past FLT_MAX), and the client drops a
+STATE_UPDATE carrying one, so a widget keeps its last value; a fault is shown
+by sending a string. (3) Both runtimes drop an empty TOGGLE_CHANGE or
+SELECTION_CHANGE, and a TEXT_SUBMIT whose length byte exceeds its payload
+(libudisplay used to hand the application a length past the received bytes).
 **Effort:** S
 **Priority:** P3
 **Depends on:** TODO-058.

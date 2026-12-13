@@ -19,6 +19,7 @@
 #include "protocol.h"
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 /* ── Minimal chunk fixture (1 dummy chunk) ───────────────────────────────── */
@@ -46,11 +47,14 @@ static int g_event_calls = 0;
 static int g_ready_calls = 0;
 static int g_error_calls = 0;
 static udisplay_event_t g_last_event{};
+static std::string g_last_text;   /* ev->text.str is valid only during the callback */
 
 static void on_event(const udisplay_event_t* ev, void*)
 {
     ++g_event_calls;
     g_last_event = *ev;
+    if (ev->event_type == UDISPLAY_EVENT_TEXT_SUBMIT)
+        g_last_text.assign(ev->text.str, ev->text.len);
 }
 
 static void on_ready(void*)
@@ -73,6 +77,7 @@ protected:
         g_ready_calls = 0;
         g_error_calls = 0;
         g_last_event  = udisplay_event_t{};
+        g_last_text.clear();
         sent.clear();
 
         udisplay_config_t cfg{};
@@ -277,6 +282,85 @@ TEST_F(UDisplayTest, SendFloat_AllowedAfterActive)
     size_t before = sent.size();
     udisplay_send_float(&ctx_, 0x10u, 3.14f);
     EXPECT_GT(sent.size(), before);   /* something sent */
+}
+
+/* ── send_float non-finite rejection and malformed payloads (TODO-062) ──── */
+
+static float float_from_bits(uint32_t bits)
+{
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+TEST_F(UDisplayTest, SendFloat_NonFiniteNotSent)
+{
+    /* float32 values on the wire are finite: NaN and ±Inf are dropped,
+     * as dispatch_event drops them inbound. */
+    udisplay_on_connect(&ctx_);
+    feed({ 0x02u });
+    size_t before = sent.size();
+    for (uint32_t bits : { 0x7FC00000u, 0xFFC00000u, 0x7F800001u, 0xFFFFFFFFu,
+                           0x7F800000u, 0xFF800000u })
+        udisplay_send_float(&ctx_, 0x10u, float_from_bits(bits));
+    EXPECT_EQ(sent.size(), before);
+}
+
+TEST_F(UDisplayTest, SendFloat_FiniteExtremesSent)
+{
+    udisplay_on_connect(&ctx_);
+    feed({ 0x02u });
+    size_t before = sent.size();
+    for (uint32_t bits : { 0x7F7FFFFFu, 0xFF7FFFFFu, 0x00000001u, 0x80000000u })
+        udisplay_send_float(&ctx_, 0x10u, float_from_bits(bits));
+    EXPECT_EQ(sent.size(), before + 4u);
+}
+
+TEST_F(UDisplayTest, ToggleAndSelection_EmptyPayloadDropped)
+{
+    /* An empty payload is malformed: not "off", not the first item. */
+    udisplay_on_connect(&ctx_);
+    feed({ 0x02u });
+    feed({ 0x31u, 0x11u, 0x03u });   /* TOGGLE_CHANGE, no state */
+    feed({ 0x31u, 0x12u, 0x05u });   /* SELECTION_CHANGE, no index */
+    EXPECT_EQ(g_event_calls, 0);
+
+    feed({ 0x31u, 0x11u, 0x03u, 0x01u, 0xAAu });   /* trailing byte ignored */
+    ASSERT_EQ(g_event_calls, 1);
+    EXPECT_EQ(g_last_event.event_type, UDISPLAY_EVENT_TOGGLE_CHANGE);
+    EXPECT_EQ(g_last_event.toggle_state, 1u);
+    feed({ 0x31u, 0x12u, 0x05u, 0x00u });
+    ASSERT_EQ(g_event_calls, 2);
+    EXPECT_EQ(g_last_event.event_type, UDISPLAY_EVENT_SELECTION_CHANGE);
+    EXPECT_EQ(g_last_event.selection_index, 0u);
+}
+
+TEST_F(UDisplayTest, TextSubmit_MalformedPayloadDropped)
+{
+    /* No length byte, or a length byte claiming more text than the payload
+     * carries: dropped, so the application never reads past the payload. */
+    udisplay_on_connect(&ctx_);
+    feed({ 0x02u });
+    feed({ 0x31u, 0x13u, 0x04u });
+    feed({ 0x31u, 0x13u, 0x04u, 0x03u, 'a', 'b' });
+    feed({ 0x31u, 0x13u, 0x04u, 0xFFu });
+    EXPECT_EQ(g_event_calls, 0);
+}
+
+TEST_F(UDisplayTest, TextSubmit_WellFormedPayloadDispatched)
+{
+    udisplay_on_connect(&ctx_);
+    feed({ 0x02u });
+    feed({ 0x31u, 0x13u, 0x04u, 0x00u });              /* empty text */
+    ASSERT_EQ(g_event_calls, 1);
+    EXPECT_EQ(g_last_event.text.len, 0u);
+    EXPECT_EQ(g_last_text, "");
+    feed({ 0x31u, 0x13u, 0x04u, 0x02u, 'a', 'b' });    /* exactly fits */
+    ASSERT_EQ(g_event_calls, 2);
+    EXPECT_EQ(g_last_text, "ab");
+    feed({ 0x31u, 0x13u, 0x04u, 0x01u, 'a', 'b' });    /* trailing byte */
+    ASSERT_EQ(g_event_calls, 3);
+    EXPECT_EQ(g_last_text, "a");
 }
 
 TEST_F(UDisplayTest, ActiveReset_OnDisconnect)

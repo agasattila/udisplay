@@ -7,6 +7,8 @@
 #include <yaml-cpp/eventhandler.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
@@ -630,12 +632,28 @@ static int buildWidget(const std::string& key,
 
     case WidgetType::Slider: {
         double sliderMin = 0.0, sliderMax = 100.0, sliderStep = 1.0;
-        if (node["min"] && node["min"].IsScalar())
-            sliderMin = node["min"].as<double>();
-        if (node["max"] && node["max"].IsScalar())
-            sliderMax = node["max"].as<double>();
-        if (node["step"] && node["step"].IsScalar()) {
-            sliderStep = node["step"].as<double>();
+        /* min/max/step become float32 SLIDER_CHANGE values, so each must
+         * be a finite number a float32 can hold: .nan would pass every
+         * check below (all comparisons with NaN are false), and .inf or a
+         * value past FLT_MAX would send ±Inf, which the device drops
+         * (validate.py says the same). TODO-062. */
+        bool sliderNumbersOk = true;
+        const auto sliderNumber = [&](const char* field, double& out) {
+            if (!node[field] || !node[field].IsScalar()) return false;
+            out = node[field].as<double>();
+            if (!(std::fabs(out) <= std::numeric_limits<float>::max())) {
+                diag(diags, Severity::Error, key, field,
+                     QStringLiteral("slider %1 must be a finite number within "
+                                    "float32 range; got %2")
+                         .arg(QLatin1String(field), qs(node[field].Scalar())));
+                sliderNumbersOk = false;
+                return false;
+            }
+            return true;
+        };
+        sliderNumber("min", sliderMin);
+        sliderNumber("max", sliderMax);
+        if (sliderNumber("step", sliderStep)) {
             if (sliderStep <= 0.0) {
                 diag(diags, Severity::Warning, key, "step",
                      QStringLiteral("slider step must be > 0; got %1; using 1")
@@ -643,7 +661,7 @@ static int buildWidget(const std::string& key,
                 sliderStep = 1.0;
             }
         }
-        if (sliderMax <= sliderMin) {
+        if (sliderNumbersOk && sliderMax <= sliderMin) {
             diag(diags, Severity::Warning, key, "max",
                  QStringLiteral("slider max (%1) must be greater than min (%2)")
                      .arg(sliderMax).arg(sliderMin));

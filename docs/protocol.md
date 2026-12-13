@@ -499,10 +499,12 @@ Used in STATE_UPDATE (data path) and EVENT messages.
 
 | Code | Name | Size | Encoding |
 |---|---|---|---|
-| `0x01` | `float32` | 4 bytes | IEEE 754 single-precision, little-endian |
+| `0x01` | `float32` | 4 bytes | IEEE 754 single-precision, little-endian; always finite (see below) |
 | `0x02` | `int32` | 4 bytes | signed 32-bit integer, little-endian |
 | `0x03` | `uint8` | 1 byte | unsigned 8-bit integer |
 | `0x04` | `string` | 1 + N bytes | `u8` length prefix + UTF-8 bytes (max 255 chars) |
+
+A `float32` value is always finite, in both directions. NaN, +Inf and -Inf (all exponent bits set) are never sent: libudisplay's `udisplay_send_float()` and the MicroPython runtime's `send_float()` drop them (the MicroPython one also drops a value outside the float32 range, which would arrive as ±Inf), and the client clamps a slider value to the float32 range before sending it. A receiver drops a message carrying one: the client ignores such a STATE_UPDATE, so the widget keeps its last value, and the device runtime drops such a `slider_change`. To show a fault such as a missing sensor reading, send a `string` instead.
 
 ---
 
@@ -525,6 +527,8 @@ Used in EVENT messages (client → device).
 For `button-group`: `widget_id` identifies the pressed item within the group (each item has its own widget_id assigned by codegen). A press does not select the item: selection is device-authoritative. Firmware confirms a selection with STATE_UPDATE on the **group's** `widget_id`, value type `uint8`, value = the selected item's `widget_id` (`0` = no item selected; `0x00`–`0x0F` are reserved, so `0` never names a real item). The client shows the selection only after that STATE_UPDATE arrives.
 
 For `dropdown`: `widget_id` identifies the dropdown itself. The value byte is the 0-based index of the selected item in YAML declaration order.
+
+For `toggle_change`, `selection_change` and `text_submit`: a payload too short for its value is malformed, and the device runtime drops it without invoking the application callback, rather than delivering a made-up value. An empty `toggle_change` is not "off", an empty `selection_change` is not the first item, and a `text_submit` with no length byte, or whose length byte is larger than the bytes that follow, is not delivered as empty or cut-short text. Bytes after the value are ignored.
 
 For `slider_change`: the value must be a finite `float32`. The device runtime (libudisplay and the MicroPython runtime) silently drops an event whose value is NaN, +Inf, or -Inf (all exponent bits set) without invoking the application callback, because NaN slips past ordinary range clamps. No STATE_UPDATE is sent in reply, so a client should not send one. A payload shorter than 4 bytes is malformed and is dropped the same way (it is not delivered as `0.0`); bytes after the first 4 are ignored.
 
@@ -893,3 +897,4 @@ are the real-hardware showpieces.
 | v2.5 | 2026-09-30 | BLE transport readiness check (issue #45). First-fragment `flags` now defined: `0x00` = data, `0x01` = transport control; other values stay reserved. New control message `HELLO` (`0x01`): the device repeats it every 100 ms after the client subscribes and sends `HANDSHAKE` only after the client echoes it, because an ATT-confirmed indication can still be lost before it reaches the client application. libudisplay: optional host timer (`timer_start`/`timer_stop` in `udisplay_config_t`, `udisplay_timer_expired()`, `udisplay_set_timer()`); without one, the HELLO is retried from `udisplay_heartbeat()`. BLE only; no PROTO_VERSION bump. Older clients reject `flags = 0x01`, so devices on this version need an updated client. |
 | v2.6 | 2026-10-01 | Every widget gets a `widget_id` (issue #43): containers (`section`/`row`/`grid`/`dpad`) and decorations (`label`/`separator`) now take an ID slot, and every container key is a segment of its descendants' ID paths (`section.row.leaf`). Generated firmware names use a separate name path: `section`/`row`/`grid` add a prefix only with `namespace: true`, while `dpad`, `button-group` and button faces always do, and names must be unique per naming scope. SET_PROPERTY/RESET_PROPERTY can target any widget; `ENABLED`/`VISIBLE` on a container apply to its subtree. IDs shift relative to the old leaf-only scheme, so PROTO_VERSION bumped to 0x05: older clients reject v5 devices with the existing "Update the app" error. Firmware generated before 0x05 must be regenerated — the client has no leaf-only fallback (pre-release, no compatibility shim). No message-format change. |
 | v2.7 | 2026-10-19 | Client BLE write timeout (issue #23). The Qt client fails the link with "BLE write timeout" when a `control` WRITE_WITH_RESPONSE isn't confirmed within 5 s, instead of waiting on the ATT 30 s timeout, which some host stacks never enforce. Devices must send the write response within that window: on NimBLE it goes out after the write callback (and the event handlers `udisplay_feed()` calls from it) returns. BLE only; no message-format change, no PROTO_VERSION bump. |
+| v2.8 | 2026-12-13 | Non-finite floats and malformed events (issue #61, TODO-062). A `float32` value is always finite in both directions: the device runtimes don't send NaN/±Inf, and the client drops a STATE_UPDATE carrying one. The device runtimes drop a `toggle_change` or `selection_change` with an empty payload and a `text_submit` whose length byte exceeds its payload, instead of delivering a made-up value. No wire-format change, no PROTO_VERSION bump. |

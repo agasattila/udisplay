@@ -36,6 +36,10 @@ from .widget_ids import (  # noqa: E402
 BUTTON_GROUP_RESERVED_ITEM_KEYS = {"set", "clear"}
 
 
+# The largest finite float32: a slider's min/max/step travel as float32.
+FLT32_MAX = 3.4028234663852886e38
+
+
 # A dropdown selection is its item's 0-based position (0..N-1), sent as a
 # uint8 -- so at most 256 items are addressable. The generated C++ dispatch
 # range-checks the index against N before casting it to the enum.
@@ -271,7 +275,7 @@ def _semantic_errors_in_map(widgets: dict, path_prefix: str,
                             style_names: set[str]) -> list[str]:
     """
     Recursive semantic check for a widget map.
-    - slider min < max
+    - slider min < max, each of min/max/step finite and within float32
     - dropdown has at most MAX_DROPDOWN_ITEMS items
     - dpad's button children must all have position
     - style: names a declared stylesheet (containers, button face children
@@ -335,8 +339,24 @@ def _semantic_errors_in_map(widgets: dict, path_prefix: str,
                 )
 
         if wtype == "slider":
+            # min/max/step become float32 SLIDER_CHANGE values: each must
+            # be finite and within float32 range. `.nan` passes every
+            # other check (comparisons with NaN are False), and `.inf` or
+            # a value past FLT_MAX would reach the device as +-Inf, which
+            # it drops. The client's YamlParser rejects the same. TODO-062.
+            out_of_range = [
+                field for field in ("min", "max", "step")
+                if _is_number(widget.get(field))
+                and not (-FLT32_MAX <= widget[field] <= FLT32_MAX)
+            ]
+            for field in out_of_range:
+                errors.append(
+                    f"  {widget_path}: slider `{field}` ({widget[field]}) must be "
+                    f"a finite number within float32 range"
+                )
             mn, mx = widget.get("min"), widget.get("max")
-            if mn is not None and mx is not None and mn >= mx:
+            if (not out_of_range and mn is not None and mx is not None
+                    and mn >= mx):
                 errors.append(
                     f"  {widget_path}: slider `min` ({mn}) must be less than `max` ({mx})"
                 )
@@ -344,10 +364,14 @@ def _semantic_errors_in_map(widgets: dict, path_prefix: str,
     return errors
 
 
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def semantic_errors(doc: dict) -> list[str]:
     """
     Semantic checks not expressible in JSON Schema:
-    - slider min < max
+    - slider min < max, each of min/max/step finite and within float32
     - dropdown has at most MAX_DROPDOWN_ITEMS items
     - dpad's button children must all have position
     - style: names a declared stylesheet

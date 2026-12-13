@@ -6,7 +6,10 @@
 #include "DeviceInfo.h"
 #include "WidgetDump.h"
 #include <QDebug>
+#include <algorithm>
+#include <cmath>
 #include <functional>
+#include <limits>
 #include <utility>
 #ifdef HAVE_BLE
 #include "BleTransport.h"
@@ -678,6 +681,13 @@ void DeviceController::sendButtonClick(int widgetId)
 void DeviceController::sendSliderChange(int widgetId, double value)
 {
     if (widgetId < 0x10 || widgetId > 0xFF) return;
+    /* SLIDER_CHANGE carries a finite float32, and the device drops any
+     * other (docs/protocol.md). YamlParser keeps min/max within float32,
+     * so this only guards the narrowing: drop NaN, clamp the rest, since
+     * a double past FLT_MAX would narrow to ±Inf. TODO-062. */
+    if (std::isnan(value)) return;
+    const double flt = std::numeric_limits<float>::max();
+    value = std::clamp(value, -flt, flt);
     if (m_transport && m_transport->isConnected())
         m_transport->send(Proto::encodeEventSliderChange(
             static_cast<uint8_t>(widgetId),

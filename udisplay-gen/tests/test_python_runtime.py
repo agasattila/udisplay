@@ -507,6 +507,26 @@ class TestUDisplayDeviceSenders:
         payload, _ = tcp_unframe(sent[0])
         assert payload == proto_state_float(0x10, 3.14)
 
+    @pytest.mark.parametrize("value", [
+        float("nan"), float("inf"), float("-inf"),
+        3.5e38, -3.5e38,     # past FLT_MAX: would arrive as +-Inf
+        10 ** 40,            # an int past FLT_MAX
+    ])
+    def test_send_float_non_finite_not_sent(self, value):
+        """TODO-062: float32 values on the wire are finite, as
+        udisplay_send_float; send_float drops anything else."""
+        dev, sent = self._active_device()
+        dev.send_float(0x10, value)
+        assert sent == []
+
+    def test_send_float_float32_extremes_sent(self):
+        dev, sent = self._active_device()
+        flt_max = struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0]
+        for value in (flt_max, -flt_max, 0.0, 7):
+            dev.send_float(0x10, value)
+        assert [tcp_unframe(m)[0] for m in sent] == [
+            proto_state_float(0x10, v) for v in (flt_max, -flt_max, 0.0, 7)]
+
     def test_set_property(self):
         dev, sent = self._active_device()
         dev.set_property(0x10, 0x01, 0)
@@ -668,24 +688,56 @@ class TestDispatchEventFallbacks:
         dev.feed(tcp_frame(bytes([MSG_CLIENT_READY])))
         dev.feed(tcp_frame(bytes([MSG_EVENT, 0x10, UDISPLAY_EVENT_BUTTON_CLICK])))  # must not raise
 
-    def test_truncated_payloads_fall_back_to_defaults(self):
-        """Each event type's payload-too-short guard in _dispatch_event:
-        slider_change<4 bytes -> dropped (no callback), toggle_change
-        empty -> 0, selection_change empty -> 0, text_submit empty -> ''."""
+    def _active_recorder(self):
         events = []
         dev, sent = _make_device(on_event=lambda w, t, v: events.append((t, v)))
         dev.on_connect()
         dev.feed(tcp_frame(bytes([MSG_CLIENT_READY])))
+        return dev, events
 
+    def test_truncated_payloads_dropped(self):
+        """TODO-062: each event type with a payload drops a malformed one
+        instead of fabricating a value: slider_change < 4 bytes, an empty
+        toggle_change (not "off"), an empty selection_change (not the first
+        item) and a text_submit without its length byte. Same rules as
+        udisplay.c's dispatch_event."""
+        dev, events = self._active_recorder()
         dev.feed(tcp_frame(bytes([MSG_EVENT, 0x10, UDISPLAY_EVENT_SLIDER_CHANGE, 0x01, 0x02])))
         dev.feed(tcp_frame(bytes([MSG_EVENT, 0x11, UDISPLAY_EVENT_TOGGLE_CHANGE])))
         dev.feed(tcp_frame(bytes([MSG_EVENT, 0x12, UDISPLAY_EVENT_SELECTION_CHANGE])))
         dev.feed(tcp_frame(bytes([MSG_EVENT, 0x13, UDISPLAY_EVENT_TEXT_SUBMIT])))
+        assert events == []
 
+    def test_text_submit_length_past_payload_dropped(self):
+        """A length byte claiming more text than the payload carries is
+        malformed: dropped, not delivered cut short."""
+        dev, events = self._active_recorder()
+        head = bytes([MSG_EVENT, 0x13, UDISPLAY_EVENT_TEXT_SUBMIT])
+        dev.feed(tcp_frame(head + bytes([3]) + b"ab"))
+        dev.feed(tcp_frame(head + bytes([255])))
+        assert events == []
+
+    def test_well_formed_payloads_still_dispatched(self):
+        """The boundaries of the checks above: one byte is a whole toggle
+        or selection payload, a zero length byte is the empty text, a
+        length that exactly fits is delivered, and trailing bytes are
+        ignored. A drop doesn't wedge later events."""
+        dev, events = self._active_recorder()
+        dev.feed(tcp_frame(bytes([MSG_EVENT, 0x11, UDISPLAY_EVENT_TOGGLE_CHANGE])))
+        dev.feed(tcp_frame(bytes([MSG_EVENT, 0x11, UDISPLAY_EVENT_TOGGLE_CHANGE, 0])))
+        dev.feed(tcp_frame(bytes([MSG_EVENT, 0x11, UDISPLAY_EVENT_TOGGLE_CHANGE, 1, 0xAA])))
+        dev.feed(tcp_frame(bytes([MSG_EVENT, 0x12, UDISPLAY_EVENT_SELECTION_CHANGE, 4])))
+        head = bytes([MSG_EVENT, 0x13, UDISPLAY_EVENT_TEXT_SUBMIT])
+        dev.feed(tcp_frame(head + bytes([0])))
+        dev.feed(tcp_frame(head + bytes([2]) + b"ab"))
+        dev.feed(tcp_frame(head + bytes([1]) + b"ab"))
         assert events == [
             (UDISPLAY_EVENT_TOGGLE_CHANGE, 0),
-            (UDISPLAY_EVENT_SELECTION_CHANGE, 0),
+            (UDISPLAY_EVENT_TOGGLE_CHANGE, 1),
+            (UDISPLAY_EVENT_SELECTION_CHANGE, 4),
             (UDISPLAY_EVENT_TEXT_SUBMIT, ""),
+            (UDISPLAY_EVENT_TEXT_SUBMIT, "ab"),
+            (UDISPLAY_EVENT_TEXT_SUBMIT, "a"),
         ]
 
 

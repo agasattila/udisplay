@@ -96,22 +96,27 @@ static void dispatch_event(udisplay_t* ctx, const proto_inbound_t* in)
             }
             break;
 
+        /* A malformed payload is dropped like a truncated SLIDER_CHANGE,
+         * never delivered as a fabricated value: an empty TOGGLE_CHANGE is
+         * not "off", an empty SELECTION_CHANGE is not the first item
+         * (TODO-062). Trailing bytes are ignored. */
         case UDISPLAY_EVENT_TOGGLE_CHANGE:
-            ev.toggle_state = (plen >= 1u) ? payload[0] : 0u;
+            if (plen < 1u) return;
+            ev.toggle_state = payload[0];
             break;
 
         case UDISPLAY_EVENT_TEXT_SUBMIT:
-            if (plen >= 1u) {
-                ev.text.len = payload[0];
-                ev.text.str = (plen > 1u) ? (const char*)(payload + 1) : "";
-            } else {
-                ev.text.len = 0;
-                ev.text.str = "";
-            }
+            /* [len][len bytes]: a length byte claiming more text than the
+             * payload carries would hand the application a length that
+             * reads past the received bytes. */
+            if (plen < 1u || payload[0] > plen - 1u) return;
+            ev.text.len = payload[0];
+            ev.text.str = (ev.text.len > 0u) ? (const char*)(payload + 1) : "";
             break;
 
         case UDISPLAY_EVENT_SELECTION_CHANGE:
-            ev.selection_index = (plen >= 1u) ? payload[0] : 0u;
+            if (plen < 1u) return;
+            ev.selection_index = payload[0];
             break;
 
         case UDISPLAY_EVENT_BUTTON_CLICK:
@@ -489,6 +494,13 @@ void udisplay_heartbeat(udisplay_t* ctx)
 
 void udisplay_send_float(udisplay_t* ctx, uint8_t widget_id, float value)
 {
+    /* float32 values on the wire are finite (docs/protocol.md): drop NaN
+     * and ±Inf here, as dispatch_event drops them inbound, so a sensor
+     * fault never reaches the client as a number. Checked on the raw bits
+     * so it holds under -ffast-math and needs no libm. TODO-062. */
+    uint32_t bits;
+    memcpy(&bits, &value, 4);
+    if ((bits & 0x7F800000u) == 0x7F800000u) return;
     uint16_t n = proto_state_float(ctx->msg_buf, UDISPLAY_MAX_MSG_SIZE, widget_id, value);
     do_send(ctx, ctx->msg_buf, n);
 }

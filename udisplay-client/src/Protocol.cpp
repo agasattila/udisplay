@@ -248,6 +248,11 @@ bool parseStateUpdate(const QByteArray& msg, StateUpdateData& out)
         if (msg.size() < 7) return false;
         {
             uint32_t bits = getU32le(p + 3);
+            /* float32 values on the wire are finite (docs/protocol.md):
+             * NaN/±Inf (exponent bits all set) is malformed, dropped like
+             * a short message, so a widget keeps its last value. Both
+             * device runtimes refuse to send one. TODO-062. */
+            if ((bits & 0x7F800000u) == 0x7F800000u) return false;
             memcpy(&out.f32Value, &bits, 4);
         }
         break;

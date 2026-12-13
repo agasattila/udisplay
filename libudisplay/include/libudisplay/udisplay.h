@@ -226,10 +226,10 @@ typedef struct {
     uint8_t  event_type;   /**< UDISPLAY_EVENT_* constant */
     union {
         float   slider_value;     /**< EVENT_SLIDER_CHANGE; always finite (NaN/±Inf and <4-byte payloads are dropped), range not checked */
-        uint8_t toggle_state;     /**< EVENT_TOGGLE_CHANGE (0=off, 1=on) */
-        uint8_t selection_index;  /**< EVENT_SELECTION_CHANGE — 0-based item index */
+        uint8_t toggle_state;     /**< EVENT_TOGGLE_CHANGE (0=off, 1=on); an empty payload is dropped */
+        uint8_t selection_index;  /**< EVENT_SELECTION_CHANGE — 0-based item index; an empty payload is dropped, range not checked */
         struct {
-            const char* str;    /**< EVENT_TEXT_SUBMIT — valid only during callback */
+            const char* str;    /**< EVENT_TEXT_SUBMIT — valid only during callback; not NUL-terminated. A payload whose length byte exceeds the text it carries is dropped */
             uint8_t     len;
         } text;
     };
@@ -595,7 +595,9 @@ void udisplay_heartbeat(udisplay_t* ctx);
 
 /* ── State update senders ───────────────────────────────────────────────── */
 
-/** Send a float32 value for a widget. */
+/** Send a float32 value for a widget. NaN and ±Inf are not sent (float32
+ *  values on the wire are always finite); send a string instead to show a
+ *  fault such as a missing sensor reading. */
 void udisplay_send_float(udisplay_t* ctx, uint8_t widget_id, float value);
 
 /** Send an int32 value for a widget. */

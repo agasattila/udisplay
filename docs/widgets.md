@@ -174,6 +174,10 @@ udisplay-gen validate my_device.yaml   # exits 0 on success, non-zero with error
 
 Numeric read-only display. Renders the latest float value pushed by the device.
 No user interaction — the client never sends events for this widget type.
+The value must be finite: the runtime doesn't send NaN or ±Inf (and the client
+would ignore one), so the display keeps its last value. To show a fault such as a
+missing sensor reading, send a string with `udisplay_send_string()` (MicroPython:
+`send_string()`) on the widget's ID; text that isn't a number is shown as is.
 
 ```
 Device ──STATE_UPDATE(float)──► Client renders value
@@ -771,6 +775,9 @@ is shorter than a float32, before it reaches `on_X_change`, so handlers only
 ever see finite floats that were actually sent. Range is not checked
 on the device side, so a handler that depends on `min`/`max` should still clamp:
 any peer can send any finite value.
+`min`, `max` and `step` must each be a finite number within the float32 range
+(about ±3.4e38): `udisplay-gen validate` and the client reject `.nan`, `.inf` and
+larger values, since the slider's position travels as a float32.
 
 ```
 Client drag+release ──SLIDER_CHANGE(float)──► Device

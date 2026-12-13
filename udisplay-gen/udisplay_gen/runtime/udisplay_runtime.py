@@ -97,6 +97,11 @@ def proto_heartbeat():
     return bytes([MSG_HEARTBEAT])
 
 
+# The largest finite float32. On a port whose floats are single precision
+# the literal parses to this same value.
+_FLT_MAX = 3.4028234663852886e38
+
+
 def proto_state_float(widget_id, value):
     return bytes([MSG_STATE_UPDATE, widget_id, 0x01]) + struct.pack("<f", value)
 
@@ -473,23 +478,31 @@ class UDisplayDevice:
             if (payload[3] & 0x7F) == 0x7F and (payload[2] & 0x80):
                 return
             value = struct.unpack("<f", payload[0:4])[0]
+        # A malformed payload is dropped like a truncated SLIDER_CHANGE,
+        # never delivered as a fabricated value: an empty TOGGLE_CHANGE is
+        # not "off", an empty SELECTION_CHANGE is not the first item, and a
+        # TEXT_SUBMIT whose length byte exceeds the text it carries is not
+        # cut short. Same rules as udisplay.c's dispatch_event. TODO-062.
         elif event_type == UDISPLAY_EVENT_TOGGLE_CHANGE:
-            value = payload[0] if len(payload) >= 1 else 0
+            if len(payload) < 1:
+                return
+            value = payload[0]
         elif event_type == UDISPLAY_EVENT_TEXT_SUBMIT:
-            if len(payload) >= 1:
-                length = payload[0]
-                # errors="replace", not strict decode: payload bytes come
-                # directly from an unauthenticated TCP peer (v0 has no
-                # auth). A single invalid UTF-8 byte must not raise --
-                # this module's own contract (see docstring, and
-                # proto_parse's malformed-input handling) is that bad
-                # input is handled gracefully, never crashes the caller.
-                # Found via specialist + red-team review, 2026-09-11.
-                value = bytes(payload[1:1 + length]).decode("utf-8", "replace") if length > 0 else ""
-            else:
-                value = ""
+            if len(payload) < 1 or payload[0] > len(payload) - 1:
+                return
+            length = payload[0]
+            # errors="replace", not strict decode: payload bytes come
+            # directly from an unauthenticated TCP peer (v0 has no
+            # auth). A single invalid UTF-8 byte must not raise --
+            # this module's own contract (see docstring, and
+            # proto_parse's malformed-input handling) is that bad
+            # input is handled gracefully, never crashes the caller.
+            # Found via specialist + red-team review, 2026-09-11.
+            value = bytes(payload[1:1 + length]).decode("utf-8", "replace") if length > 0 else ""
         elif event_type == UDISPLAY_EVENT_SELECTION_CHANGE:
-            value = payload[0] if len(payload) >= 1 else 0
+            if len(payload) < 1:
+                return
+            value = payload[0]
         else:
             # BUTTON_CLICK/PRESS/RELEASE and any unknown type: no payload.
             value = None
@@ -517,6 +530,14 @@ class UDisplayDevice:
     # ── state senders ────────────────────────────────────────────────────
 
     def send_float(self, widget_id, value):
+        """Send a float32 value. NaN, +-Inf and anything outside the
+        float32 range (which would arrive as +-Inf) are not sent: float32
+        values on the wire are always finite, as udisplay_send_float.
+        Send a string instead to show a fault such as a missing reading.
+        One comparison covers all three, since every comparison with NaN
+        is False, and needs no math module. TODO-062."""
+        if not (-_FLT_MAX <= value <= _FLT_MAX):
+            return
         self._send(proto_state_float(widget_id, value))
 
     def send_int(self, widget_id, value):
