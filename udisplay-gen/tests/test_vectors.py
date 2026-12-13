@@ -11,7 +11,7 @@ import zlib
 import pytest
 
 from udisplay_gen.merkle import CHUNK_SIZE, chunk_hashes, compute, root
-from udisplay_gen.validate import semantic_errors, validate
+from udisplay_gen.validate import name_error_details, semantic_errors, validate
 from udisplay_gen.widget_ids import assign
 
 
@@ -135,8 +135,9 @@ class TestMappingKeyFixtures(TestNestingDepthFixtures):
 
 class TestNamePatternFixtures:
     """Names that aren't lowercase snake_case (issue #75): validate reports
-    every one, verbatim; the client (test_widget_id_golden_fixtures.cpp)
-    reports the first and lists them all as diagnostics."""
+    the first 20, verbatim, and counts the rest; the client
+    (test_widget_id_golden_fixtures.cpp) reports the first and lists the
+    same lines as diagnostics, under the same owners."""
     def test_fixtures_match_validate(self, vectors):
         import yaml as pyyaml
         cases = vectors["name_pattern_fixtures"]["cases"]
@@ -146,6 +147,17 @@ class TestNamePatternFixtures:
             doc = pyyaml.safe_load(case["yaml"])
             errors = validate(doc, yaml_text=case["yaml"])
             assert errors == [f"  {e}" for e in case["errors"]], name
+
+    def test_fixtures_match_owners(self, vectors):
+        """Each error's [widget path, field]: the diagnostic attribution the
+        client shows (PR #78 review)."""
+        cases = vectors["name_pattern_fixtures"]["cases"]
+        for name, case in cases.items():
+            details, omitted = name_error_details(case["yaml"])
+            owners = [[owner, field] for _, owner, field in details]
+            owners += [["", ""]] if omitted else []
+            assert owners == case["owners"], name
+            assert len(case["owners"]) == len(case["errors"]), name
 
 # ── Message encoding vectors ──────────────────────────────────────────────────
 

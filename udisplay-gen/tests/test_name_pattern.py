@@ -2,8 +2,9 @@
 
 Every key of the schema's six name maps (widget maps, button-group and
 dropdown items, theme names) must fully match ^[a-z][a-z0-9_]*$.
-validate() reports each bad name with its line and column (name_errors());
-udisplay-client's YamlParser reports the same text. The cross-tool cases
+validate() reports the first 20 bad names with their line and column, then
+counts the rest (name_errors()); udisplay-client's YamlParser reports the
+same text. The cross-tool cases
 live in tests/protocol_vectors.json (name_pattern_fixtures,
 test_vectors.py)."""
 import pytest
@@ -11,7 +12,15 @@ import yaml
 from click.testing import CliRunner
 
 from udisplay_gen.cli import cli
-from udisplay_gen.validate import load_schema, name_errors, schema_errors, validate
+from udisplay_gen.validate import (
+    MAX_NAME_ERRORS,
+    _quoted_name,
+    load_schema,
+    name_error_details,
+    name_errors,
+    schema_errors,
+    validate,
+)
 
 
 def test_fixtures_cover_issue_cases(vectors):
@@ -19,7 +28,8 @@ def test_fixtures_cover_issue_cases(vectors):
     cases = vectors["name_pattern_fixtures"]["cases"]
     errors = "\n".join(e for c in cases.values() for e in c["errors"])
     for shown in ("'Lamp'", "'a-b'", "'1a'", "'_a'", "'lámpa'", r"'lamp\n'",
-                  r"'a\t'", r"'b\x01'", r"'c\x7f'"):
+                  r"'a\t'", r"'b\x01'", r"'c\x7f'", r"'a\\n'", r"'it\'s'",
+                  r"'a\u202eb'", r"'e\U000e0041'", "'..."):
         assert shown in errors, shown
     for kind in ("widget name", "item name", "theme name"):
         assert kind in errors, kind
@@ -37,10 +47,34 @@ def test_aliased_map_checked_once():
     for r in range(1, 200):
         lines += [f"  r{r}:", "    type: row", "    widgets: *bad"]
     lines += ["  dd:", "    type: dropdown", "    items: *bad"]
-    errors = name_errors("\n".join(lines) + "\n")
-    # Each bad key once as a widget name, once as a dropdown item name.
-    assert len(errors) == 2 * keys
-    assert sum("item name" in e for e in errors) == keys
+    details, omitted = name_error_details("\n".join(lines) + "\n")
+    # Each bad key once as a widget name, once as a dropdown item name:
+    # 20 listed, the rest counted.
+    assert len(details) + omitted == 2 * keys
+    assert [owner for _, owner, _ in details[:2]] == ["dd", "r0"]
+
+
+def test_many_bad_names_listed_up_to_the_cap():
+    """~100k bad names (what fits in the client's 1 MB YAML cap) give 20
+    lines and one count, not 100k lines (PR #78 review)."""
+    keys = 100_000
+    text = "widgets: {" + ", ".join(f"Bad{i}: 0" for i in range(keys)) + "}\n"
+    errors = name_errors(text)
+    assert len(errors) == MAX_NAME_ERRORS + 1
+    assert errors[-1] == f"and {keys - MAX_NAME_ERRORS} more bad names"
+
+
+@pytest.mark.parametrize("name, shown", [
+    ("a\\n", r"'a\\n'"),           # a literal backslash, then n
+    ("a\n", r"'a\n'"),               # a newline
+    ("it's", r"'it\'s'"),
+    ("x\u202ey", r"'x\u202ey'"),     # right-to-left override
+    ("\ud800", r"'\ud800'"),         # a lone surrogate ("\ud800" in YAML)
+    ("Z" * 65, "'" + "Z" * 64 + "'..."),
+])
+def test_shown_name(name, shown):
+    """A shown name reads back as exactly one name (PR #78 review)."""
+    assert _quoted_name(name) == shown
 
 
 def test_items_of_other_types_are_not_names():

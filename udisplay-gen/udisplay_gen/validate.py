@@ -7,6 +7,7 @@ Schema validation (JSON Schema) + semantic checks not expressible in schema.
 """
 from __future__ import annotations
 
+import heapq
 import json
 import re
 import pathlib
@@ -177,41 +178,95 @@ _NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
 _ITEM_NAME_TYPES = ("button-group", "dropdown")
 
 
-def _shown_name(name: str) -> str:
-    """A name as name errors print it: control characters escaped, so a
-    "lamp\\n" key doesn't split the message. YamlParser.cpp shownName()
-    escapes the same characters the same way."""
+# At most this many name errors are listed; the rest are counted in one
+# closing "and N more bad names" line (YamlParser.cpp kMaxNameErrors). A
+# document can hold ~100k bad names (entries that aren't maps never count
+# toward MAX_WIDGETS).
+MAX_NAME_ERRORS = 20
+
+# A name longer than this many code points is shown cut short
+# (YamlParser.cpp kMaxShownNameLength).
+MAX_SHOWN_NAME_LENGTH = 64
+
+# Characters a name error escapes as \uHHHH (\UHHHHHHHH past U+FFFF)
+# although they're printable in YAML: C1 controls, and the format, line
+# separator and bidirectional controls that would hide or reorder text in
+# the message, plus lone surrogates (a "\ud800" escape). A fixed list, not
+# Unicode's Cf category, so that this and YamlParser.cpp isInvisible()
+# agree without a Unicode table.
+_INVISIBLE = (
+    (0x0080, 0x009F), (0x00AD, 0x00AD), (0x061C, 0x061C),
+    (0x180E, 0x180E), (0x200B, 0x200F), (0x2028, 0x202E),
+    (0x2060, 0x2064), (0x2066, 0x206F), (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB), (0xE0001, 0xE0001), (0xE0020, 0xE007F),
+    (0xD800, 0xDFFF),
+)
+
+
+def _shown_name(name: str) -> tuple[str, bool]:
+    """A name as name errors and their paths print it, and whether it was
+    cut short: backslash and quote escaped as \\\\ and \\', \\n and \\t,
+    other ASCII controls as \\xHH, _INVISIBLE characters as \\uHHHH, so
+    every shown name reads back as exactly one name and a "lamp\\n" key
+    doesn't split the message. Only the first MAX_SHOWN_NAME_LENGTH code
+    points are shown. YamlParser.cpp shownName() writes the same text."""
     out = []
-    for c in name:
-        if c == "\n":
+    for c in name[:MAX_SHOWN_NAME_LENGTH]:
+        cp = ord(c)
+        if c in "\\'":
+            out.append("\\" + c)
+        elif c == "\n":
             out.append("\\n")
         elif c == "\t":
             out.append("\\t")
-        elif ord(c) < 0x20 or ord(c) == 0x7F:
-            out.append(f"\\x{ord(c):02x}")
+        elif cp < 0x20 or cp == 0x7F:
+            out.append(f"\\x{cp:02x}")
+        elif any(lo <= cp <= hi for lo, hi in _INVISIBLE):
+            out.append(f"\\U{cp:08x}" if cp > 0xFFFF else f"\\u{cp:04x}")
         else:
             out.append(c)
-    return "".join(out)
+    return "".join(out), len(name) > MAX_SHOWN_NAME_LENGTH
 
 
-def name_errors(yaml_text: str) -> list[str]:
-    """The error text for every name that isn't a lowercase snake_case
-    identifier (`^[a-z][a-z0-9_]*$`), sorted by position, or [] if every
-    name is one (issue #75). Names are the keys of the schema's six name
-    maps: every `widgets:` map (top level, row/grid/section, button face,
-    dpad), the `items:` of a button-group or dropdown, and the theme names
-    under the top-level `style:`. udisplay-client's YamlParser.cpp
-    nameErrors() walks the same maps and reports the same text, verbatim.
+def _quoted_name(name: str) -> str:
+    """`name` quoted for a message: 'name', or 'first 64 code points'...
+    when cut short. Quotes inside are escaped, so the dots after the
+    closing quote can't be part of the name."""
+    shown, cut = _shown_name(name)
+    return f"'{shown}'" + ("..." if cut else "")
 
-    Follows the same edges as widget_limit_error() (every `widgets:` map of
-    a widget that is a mapping, whatever its type), so run it only after
-    that check passed: the recursion is then at most MAX_NESTING_DEPTH
-    deep. A map an alias repeats is checked once, so its names are
-    reported once and the walk is linear in the document's size."""
+
+def _path_segment(name: str) -> str:
+    """`name` as one segment of an error's widget path: shown the same
+    way, a cut one ending in "..."."""
+    shown, cut = _shown_name(name)
+    return shown + ("..." if cut else "")
+
+
+def name_error_details(yaml_text: str) -> tuple[list[tuple[str, str, str]], int]:
+    """The first MAX_NAME_ERRORS names that aren't lowercase snake_case
+    identifiers (`^[a-z][a-z0-9_]*$`), in document order, as
+    (message, owner, field), and how many more there were (issue #75).
+    owner is the path of the widget whose map holds the name ("" at top
+    level, segments shown as names are), field the map: "widgets", "items"
+    or "style". udisplay-client's YamlParser.cpp nameErrors() reports the
+    same messages, verbatim, under the same owner and field.
+
+    Names are the keys of the schema's six name maps: every `widgets:` map
+    (top level, row/grid/section, button face, dpad), the `items:` of a
+    button-group or dropdown, and the theme names under the top-level
+    `style:`. Follows the same edges as widget_limit_error() (every
+    `widgets:` map of a widget that is a mapping, whatever its type), so
+    run it only after that check passed: the recursion is then at most
+    MAX_NESTING_DEPTH deep. A map an alias repeats is checked once, so its
+    names are reported once and the walk is linear in the document's
+    size. Only the listed names are worded."""
     root = yaml.compose(yaml_text)
     if not isinstance(root, yaml.MappingNode):
-        return []
-    found: list[tuple[int, int, str]] = []
+        return [], 0
+    # (line, column, kind, key node, owner, field): ordered by position,
+    # then kind (a map aliased both as `widgets` and as `items`).
+    found: list[tuple[int, int, str, yaml.Node, str, str]] = []
     # An alias is the same node object: each map is checked (and walked)
     # once, so a map aliased many times costs once, not once per alias.
     seen: set[tuple[int, str]] = set()
@@ -222,35 +277,52 @@ def name_errors(yaml_text: str) -> list[str]:
                 return value_node
         return None
 
-    def check(node, kind: str) -> list[yaml.Node]:
-        """Checks the keys of mapping `node`; returns its values."""
+    def check(node, kind: str, owner: str, field: str) -> list:
+        """Checks the keys of mapping `node`; returns its (key, value)
+        pairs, or [] if it isn't a mapping or was already checked."""
         if not isinstance(node, yaml.MappingNode) or (id(node), kind) in seen:
             return []
         seen.add((id(node), kind))
         for key_node, _ in node.value:
-            name = key_node.value
-            if not _NAME_RE.fullmatch(name):
+            if not _NAME_RE.fullmatch(key_node.value):
                 mark = key_node.start_mark
-                found.append((mark.line, mark.column,
-                              f"line {mark.line + 1}, column {mark.column + 1}: "
-                              f"{kind} name '{_shown_name(name)}' must be "
-                              f"lowercase snake_case: a letter a-z, then letters "
-                              f"a-z, digits or underscores"))
-        return [value_node for _, value_node in node.value]
+                found.append((mark.line, mark.column, kind, key_node, owner, field))
+        return node.value
 
-    def walk_widgets(node) -> None:
-        for widget in check(node, "widget"):
+    def walk_widgets(node, prefix: str) -> None:
+        for key_node, widget in check(node, "widget", prefix, "widgets"):
             if not isinstance(widget, yaml.MappingNode):
                 continue
-            walk_widgets(value_of(widget, "widgets"))
+            segment = _path_segment(key_node.value)
+            path = f"{prefix}.{segment}" if prefix else segment
+            walk_widgets(value_of(widget, "widgets"), path)
             type_node = value_of(widget, "type")
             if (isinstance(type_node, yaml.ScalarNode)
                     and type_node.value in _ITEM_NAME_TYPES):
-                check(value_of(widget, "items"), "item")
+                check(value_of(widget, "items"), "item", path, "items")
 
-    walk_widgets(value_of(root, "widgets"))
-    check(value_of(root, "style"), "theme")
-    return [message for _, _, message in sorted(found)]
+    walk_widgets(value_of(root, "widgets"), "")
+    check(value_of(root, "style"), "theme", "", "style")
+    listed = heapq.nsmallest(MAX_NAME_ERRORS, found, key=lambda f: f[:3])
+    details = [
+        (f"line {line + 1}, column {column + 1}: {kind} name "
+         f"{_quoted_name(key_node.value)} must be lowercase snake_case: a letter "
+         f"a-z, then letters a-z, digits or underscores", owner, field)
+        for line, column, kind, key_node, owner, field in listed
+    ]
+    return details, len(found) - len(listed)
+
+
+def name_errors(yaml_text: str) -> list[str]:
+    """The error text for the first MAX_NAME_ERRORS names that aren't
+    lowercase snake_case identifiers, in document order, then
+    "and N more bad names" if there were more; [] if every name is one.
+    See name_error_details()."""
+    details, omitted = name_error_details(yaml_text)
+    errors = [message for message, _, _ in details]
+    if omitted:
+        errors.append(f"and {omitted} more bad name{'' if omitted == 1 else 's'}")
+    return errors
 
 
 def _yaml_line_map(yaml_text: str) -> dict[str, int]:
@@ -497,9 +569,9 @@ def validate(doc: dict, schema: dict | None = None,
     nesting level and visit every widget a YAML alias expands to, so they
     run only on a document known to be small and shallow enough.
     Then names that aren't lowercase snake_case identifiers (name_errors())
-    are the only errors reported, every one of them, each with its line
-    and column: generated identifiers derive from names, and the client
-    reports the same text."""
+    are the only errors reported, the first MAX_NAME_ERRORS of them with
+    their line and column, then a count of the rest: generated identifiers
+    derive from names, and the client reports the same text."""
     if yaml_text:
         key_error = mapping_key_error(yaml_text)
         if key_error:

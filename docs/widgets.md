@@ -97,8 +97,12 @@ error.
   newline in a quoted key). The same rule covers every name map: nested
   `widgets:` maps, button-group and dropdown `items:`, and theme names under
   `style:`. `udisplay-gen validate` and the client both reject any other
-  name, by line and column; validate lists every bad name, the client
-  reports the first and lists all of them in its diagnostics
+  name, by line and column: validate lists the first 20 bad names in
+  document order and counts the rest (`and N more bad names`); the client
+  reports the first as its error and lists the same lines in its
+  diagnostics. A name longer than 64 characters is shown cut short
+  (its first 64 characters in quotes, then `...`), and backslashes, quotes and invisible or control
+  characters in it are escaped (`\\`, `\'`, `\n`, `\x01`, `\u202e`)
 - At least one widget is required
 - Maximum **240 widgets** per device (IDs `0x10`–`0xFF`), containers,
   decorations and button-group items included. `udisplay-gen validate` and

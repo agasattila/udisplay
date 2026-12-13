@@ -195,15 +195,24 @@ private slots:
             }
             QVERIFY2(!ok, qPrintable(it.key() + ": parsed, expected a name error"));
             QCOMPARE(p.errorString(), errors.first().toString());
-            QStringList diagnosed;
+            /* Each diagnostic's message and where it points: the widget path
+             * and field ("owners"), as validate.py name_error_details()
+             * gives them (PR #78 review). */
+            QStringList diagnosed, owners;
             for (const auto& d : p.diagnostics()) {
                 QVERIFY2(d.severity == YamlParser::Severity::Error, qPrintable(it.key()));
                 diagnosed << d.message;
+                owners << d.widgetKey + QLatin1Char('|') + d.field;
             }
-            QStringList expected;
+            QStringList expected, expectedOwners;
             for (const auto& e : errors)
                 expected << e.toString();
+            for (const auto& o : c.value(QStringLiteral("owners")).toArray()) {
+                const QJsonArray pair = o.toArray();
+                expectedOwners << pair.at(0).toString() + QLatin1Char('|') + pair.at(1).toString();
+            }
             QCOMPARE(diagnosed, expected);
+            QCOMPARE(owners, expectedOwners);
         }
     }
 
