@@ -148,6 +148,10 @@ def widget_tree(widgets: dict) -> list:
 
 def _widget_tree(widgets: dict, prefix: str, name_prefix: str) -> list:
     nodes: list = []
+    # A `widgets:` or `items:` that isn't a mapping has no widgets, as in
+    # widget_limit_error(); validate reports it (map_shape_error()).
+    if not isinstance(widgets, dict):
+        return nodes
     for key, widget in widgets.items():
         if not isinstance(widget, dict):
             continue
@@ -157,12 +161,13 @@ def _widget_tree(widgets: dict, prefix: str, name_prefix: str) -> list:
                        and widget.get("namespace") is not True)
         children = _widget_tree(widget.get("widgets", {}), path,
                                 name_prefix if transparent else name_path)
-        if widget.get("type", "") == "button-group":
+        items = widget.get("items")
+        if widget.get("type", "") == "button-group" and isinstance(items, dict):
             children += [
                 WidgetNode(item_key, f"{path}.{item_key}", (), "button-group-item",
                            f"{name_path}.{item_key}", False,
                            item if isinstance(item, dict) else {})
-                for item_key, item in widget.get("items", {}).items()
+                for item_key, item in items.items()
             ]
         nodes.append(WidgetNode(key, path, tuple(children), _type_str(widget),
                                 name_path, transparent, widget))

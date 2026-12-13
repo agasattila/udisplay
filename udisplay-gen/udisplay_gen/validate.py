@@ -165,6 +165,69 @@ def mapping_key_error(yaml_text: str) -> str | None:
 _resolver = yaml.resolver.Resolver()
 
 
+ROOT_NOT_MAPPING_ERROR = "YAML root is not a mapping"
+
+# The maps whose keys are names (a widget's, an item's, a theme's): what each
+# must map those names to, for map_shape_error()'s message.
+_NAME_MAPS = {
+    "widgets": "widget names to widgets",
+    "items": "item names to items",
+    "style": "theme names to themes",
+}
+# The widget types whose `items:` is a map of item names.
+_ITEM_MAP_TYPES = ("button-group", "dropdown")
+
+
+def map_shape_error(yaml_text: str) -> str | None:
+    """The error text for the first name map, in document order, whose value
+    isn't a mapping (a list, a scalar or empty), or None if there is none
+    (issue #79). udisplay-client's YamlParser.cpp mapShapeError() reports
+    the same text, verbatim. The name maps are the top-level `widgets:` and
+    `style:`, every widget's `widgets:`, and a button-group's or dropdown's
+    `items:`; the line and column are those of the key, so an empty value
+    has a position too.
+
+    Run it on a document known to have a mapping root, plain string keys
+    (mapping_key_error()) and no widget past MAX_NESTING_DEPTH or
+    MAX_WIDGETS (widget_limit_error()): it follows the same edges as the
+    limit walk, plus dropdown items, and visits every widget an alias
+    expands to."""
+    def value(mapping: yaml.MappingNode, field: str, found: list):
+        for key, val in mapping.value:
+            if key.value == field:
+                if isinstance(val, yaml.MappingNode):
+                    return val
+                found.append((key.start_mark.line, key.start_mark.column,
+                              field))
+                return None
+        return None
+
+    root = yaml.compose(yaml_text, Loader=yaml.SafeLoader)
+    if not isinstance(root, yaml.MappingNode):
+        return None
+    found: list = []
+    value(root, "style", found)
+    stack = [value(root, "widgets", found)]
+    while stack:
+        widgets = stack.pop()
+        if widgets is None:
+            continue
+        for _, widget in widgets.value:
+            if not isinstance(widget, yaml.MappingNode):
+                continue
+            wtype = next((v.value for k, v in widget.value
+                          if k.value == "type"
+                          and isinstance(v, yaml.ScalarNode)), None)
+            stack.append(value(widget, "widgets", found))
+            if wtype in _ITEM_MAP_TYPES:
+                value(widget, "items", found)
+    if not found:
+        return None
+    line, column, field = min(found)
+    return (f"line {line + 1}, column {column + 1}: '{field}' must be a "
+            f"mapping of {_NAME_MAPS[field]}")
+
+
 def _yaml_line_map(yaml_text: str) -> dict[str, int]:
     """Build a map from dot-paths to 1-based line numbers using YAML's CST."""
     def walk(node: yaml.Node, prefix: str) -> dict[str, int]:
@@ -259,7 +322,8 @@ def _check_style_ref(style_ref: str | None, style_names: set[str],
     docs/designs/container-style-cascading.md's Revision). Factored out
     since this same check now runs from 3 sites: the main per-widget loop
     below, the button-face recursion, and the button-group items loop."""
-    if style_ref is None or style_ref in style_names:
+    # A style: that isn't a string is a schema error already.
+    if not isinstance(style_ref, str) or style_ref in style_names:
         return []
     return [
         f"  {widget_path}: style '{style_ref}' is not declared in the "
@@ -281,6 +345,11 @@ def _semantic_errors_in_map(widgets: dict, path_prefix: str,
     semantic_errors(), not per map.
     """
     errors: list[str] = []
+    # A value of the wrong type below (a `widgets:` or `items:` list, a
+    # non-numeric slider bound) is a schema error already: skip the check
+    # rather than crash on it (issue #79).
+    if not isinstance(widgets, dict):
+        return errors
 
     for key, widget in widgets.items():
         if not isinstance(widget, dict):
@@ -292,7 +361,7 @@ def _semantic_errors_in_map(widgets: dict, path_prefix: str,
 
         if wtype in CONTAINER_TYPES:
             sub_widgets = widget.get("widgets", {})
-            if wtype == "dpad":
+            if wtype == "dpad" and isinstance(sub_widgets, dict):
                 missing = [
                     k for k, v in sub_widgets.items()
                     if isinstance(v, dict) and "position" not in v
@@ -313,12 +382,14 @@ def _semantic_errors_in_map(widgets: dict, path_prefix: str,
             # Items are hand-built (no `type:` key, per buttonGroupItem's
             # schema) and have no sub-widgets of their own to recurse into —
             # just check each item's own style: ref.
-            for item_key, item in widget.get("items", {}).items():
+            items = widget.get("items")
+            items = items if isinstance(items, dict) else {}
+            for item_key, item in items.items():
                 if not isinstance(item, dict):
                     continue
                 item_path = f"{widget_path}.{item_key}"
                 errors.extend(_check_style_ref(item.get("style"), style_names, item_path))
-            for item_key in widget.get("items", {}):
+            for item_key in items:
                 if item_key in BUTTON_GROUP_RESERVED_ITEM_KEYS:
                     errors.append(
                         f"  {widget_path}.{item_key}: `{item_key}` is reserved as a "
@@ -326,8 +397,8 @@ def _semantic_errors_in_map(widgets: dict, path_prefix: str,
                         f"`{item_key}()` methods); rename this item"
                     )
 
-        if wtype == "dropdown":
-            n_items = len(widget.get("items", {}))
+        if wtype == "dropdown" and isinstance(widget.get("items"), dict):
+            n_items = len(widget["items"])
             if n_items > MAX_DROPDOWN_ITEMS:
                 errors.append(
                     f"  {widget_path}: dropdown has {n_items} items; at most "
@@ -336,12 +407,16 @@ def _semantic_errors_in_map(widgets: dict, path_prefix: str,
 
         if wtype == "slider":
             mn, mx = widget.get("min"), widget.get("max")
-            if mn is not None and mx is not None and mn >= mx:
+            if (_is_number(mn) and _is_number(mx) and mn >= mx):
                 errors.append(
                     f"  {widget_path}: slider `min` ({mn}) must be less than `max` ({mx})"
                 )
 
     return errors
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def semantic_errors(doc: dict) -> list[str]:
@@ -361,7 +436,10 @@ def semantic_errors(doc: dict) -> list[str]:
     # — matches udisplay-client's YamlParser.cpp parseStyles(), which always
     # populates a "default" entry (from the style.default: block if present,
     # else hardcoded StyleToken C++ defaults).
-    style_names = set(doc.get("style", {}).keys()) | {"default"}
+    if not isinstance(doc, dict):
+        return []
+    styles = doc.get("style")
+    style_names = (set(styles) if isinstance(styles, dict) else set()) | {"default"}
     widgets = doc.get("widgets", {})
     # Every check below recurses once per nesting level and visits every
     # widget an alias expands to (validate()).
@@ -386,15 +464,24 @@ def validate(doc: dict, schema: dict | None = None,
     (widget_ids.py widget_limit_error()), is the only error reported: the
     line map, the schema check and the semantic checks all recurse once per
     nesting level and visit every widget a YAML alias expands to, so they
-    run only on a document known to be small and shallow enough."""
+    run only on a document known to be small and shallow enough.
+    Last, a `widgets:`, `items:` or `style:` that isn't a mapping
+    (map_shape_error()) is the only error reported, so the client, which
+    has no schema, reports the same text. A root that isn't a mapping (an
+    empty document included) is reported alone after the key check."""
     if yaml_text:
         key_error = mapping_key_error(yaml_text)
         if key_error:
             return [f"  {key_error}"]
-    widgets = doc.get("widgets") if isinstance(doc, dict) else None
-    limit_error = widget_limit_error(widgets)
+    if not isinstance(doc, dict):
+        return [f"  {ROOT_NOT_MAPPING_ERROR}"]
+    limit_error = widget_limit_error(doc.get("widgets"))
     if limit_error:
         return [f"  {limit_error}"]
+    if yaml_text:
+        shape_error = map_shape_error(yaml_text)
+        if shape_error:
+            return [f"  {shape_error}"]
     if schema is None:
         schema = load_schema()
     line_map = _yaml_line_map(yaml_text) if yaml_text else {}

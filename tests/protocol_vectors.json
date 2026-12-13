@@ -712,5 +712,70 @@
       "\"<<\"": "line 1, column 1: YAML merge keys (<<) are not supported; write the keys out",
       "'~'": "line 1, column 1: mapping key is null (empty, ~ or null); keys must be strings"
     }
+  },
+  "map_shape_fixtures": {
+    "description": "Golden fixtures for a name map whose value isn't a mapping (issue #79), checked by udisplay-gen's validate() (map_shape_error()) and udisplay-client's YamlParser::parse() (mapShapeError()). The name maps are the top-level `widgets:` and `style:`, every widget's `widgets:`, and a button-group's or dropdown's `items:`. A list, a scalar or an empty value is rejected at the key's line and column, the first one in document order (an aliased value at its anchor), after the mapping-key check and the widget limits. A root that isn't a mapping, an empty document included, fails with 'YAML root is not a mapping'. `error` is udisplay-gen's only error for the YAML and the client's error string, verbatim; null means both must accept it.",
+    "cases": {
+      "widgets_list_top_level": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets:\n  - a\n  - b\n",
+        "error": "line 3, column 1: 'widgets' must be a mapping of widget names to widgets"
+      },
+      "widgets_list_in_container": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets:\n  r:\n    type: row\n    widgets: [a, b]\n",
+        "error": "line 6, column 5: 'widgets' must be a mapping of widget names to widgets"
+      },
+      "widgets_scalar": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets: 3\n",
+        "error": "line 3, column 1: 'widgets' must be a mapping of widget names to widgets"
+      },
+      "widgets_empty_in_container": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets:\n  s:\n    type: section\n    widgets:\n",
+        "error": "line 6, column 5: 'widgets' must be a mapping of widget names to widgets"
+      },
+      "button_face_widgets_list": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets:\n  b:\n    type: button\n    label: \"B\"\n    widgets:\n      - icon\n",
+        "error": "line 7, column 5: 'widgets' must be a mapping of widget names to widgets"
+      },
+      "button_group_items_list": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets:\n  g:\n    type: button-group\n    items: [a, b]\n",
+        "error": "line 6, column 5: 'items' must be a mapping of item names to items"
+      },
+      "dropdown_items_scalar": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets:\n  d:\n    type: dropdown\n    items: auto\n",
+        "error": "line 6, column 5: 'items' must be a mapping of item names to items"
+      },
+      "style_list": {
+        "yaml": "device:\n  name: \"Shape\"\nstyle:\n  - dark\nwidgets:\n  lamp:\n    type: led\n",
+        "error": "line 3, column 1: 'style' must be a mapping of theme names to themes"
+      },
+      "style_empty": {
+        "yaml": "device:\n  name: \"Shape\"\nstyle:\nwidgets:\n  lamp:\n    type: led\n",
+        "error": "line 3, column 1: 'style' must be a mapping of theme names to themes"
+      },
+      "first_in_document_order": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets:\n  r:\n    type: row\n    widgets:\n      g:\n        type: button-group\n        items: ~\n  d:\n    type: dropdown\n    items: [x]\nstyle: [dark]\n",
+        "error": "line 9, column 9: 'items' must be a mapping of item names to items"
+      },
+      "aliased_list_reported_at_anchor": {
+        "yaml": "device:\n  name: \"Shape\"\nwidgets:\n  r1:\n    type: row\n    widgets: &kids [a]\n  r2:\n    type: row\n    widgets: *kids\n",
+        "error": "line 6, column 5: 'widgets' must be a mapping of widget names to widgets"
+      },
+      "flow_style_position": {
+        "yaml": "device: {name: \"Shape\"}\nwidgets: {r: {type: row, widgets: [a]}}\n",
+        "error": "line 2, column 26: 'widgets' must be a mapping of widget names to widgets"
+      },
+      "root_is_a_list": {
+        "yaml": "- device\n- widgets\n",
+        "error": "YAML root is not a mapping"
+      },
+      "root_is_empty": {
+        "yaml": "# nothing here\n",
+        "error": "YAML root is not a mapping"
+      },
+      "all_maps": {
+        "yaml": "device:\n  name: \"Shape\"\nstyle:\n  dark:\n    accent: \"#00d4aa\"\nwidgets:\n  s:\n    type: section\n    widgets:\n      g:\n        type: button-group\n        items:\n          a:\n            label: \"A\"\n          b:\n            label: \"B\"\n      d:\n        type: dropdown\n        items:\n          x: \"X\"\n          y: \"Y\"\n",
+        "error": null
+      }
+    }
   }
 }

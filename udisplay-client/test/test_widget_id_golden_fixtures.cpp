@@ -138,6 +138,14 @@ private slots:
         checkParseFixtures(QStringLiteral("mapping_key_fixtures"));
     }
 
+    /* map_shape_fixtures: a `widgets:`, `items:` or `style:` that isn't a
+     * mapping, or a root that isn't one, fails to parse with udisplay-gen's
+     * error (map_shape_error()), verbatim (issue #79). */
+    void mapShapeFixtures_matchCodegen()
+    {
+        checkParseFixtures(QStringLiteral("map_shape_fixtures"));
+    }
+
     /* mapping_key_fixtures.plain_keys: the YAML 1.1 implicit resolver
      * (mappingKeyError()'s port of PyYAML's regexes), key by key. */
     void mappingKeyFixtures_plainKeysMatchCodegen()

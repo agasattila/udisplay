@@ -132,6 +132,13 @@ class TestMappingKeyFixtures(TestNestingDepthFixtures):
     the client's mappingKeyError()."""
     fixtures = "mapping_key_fixtures"
 
+
+class TestMapShapeFixtures(TestNestingDepthFixtures):
+    """A `widgets:`, `items:` or `style:` that isn't a mapping, and a root
+    that isn't one (issue #79): the same cases again, against the client's
+    mapShapeError()."""
+    fixtures = "map_shape_fixtures"
+
 # ── Message encoding vectors ──────────────────────────────────────────────────
 
 def _bytes(vec: dict) -> bytes:
