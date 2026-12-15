@@ -168,6 +168,54 @@ private slots:
         }
     }
 
+    /* name_pattern_fixtures: names that aren't lowercase snake_case
+     * (issue #75), the cases udisplay-gen's validate() checks
+     * (test_vectors.py). The first of udisplay-gen's errors, verbatim, is
+     * the error string; all of them, in order, are Error diagnostics. */
+    void namePatternFixtures_matchCodegen()
+    {
+        QFile f(QStringLiteral(UDISPLAY_PROTOCOL_VECTORS_JSON));
+        QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(f.errorString()));
+        const QJsonObject cases = QJsonDocument::fromJson(f.readAll()).object()
+            .value(QStringLiteral("name_pattern_fixtures")).toObject()
+            .value(QStringLiteral("cases")).toObject();
+        QVERIFY2(!cases.isEmpty(), "name_pattern_fixtures.cases must not be empty");
+
+        for (auto it = cases.begin(); it != cases.end(); ++it) {
+            const QJsonObject c = it.value().toObject();
+            const QJsonArray errors = c.value(QStringLiteral("errors")).toArray();
+            YamlParser p;
+            QList<WidgetDef> widgets;
+            QString name, version;
+            const bool ok = p.parse(c.value(QStringLiteral("yaml")).toString().toUtf8(),
+                                    widgets, name, version);
+            if (errors.isEmpty()) {
+                QVERIFY2(ok, qPrintable(it.key() + ": " + p.errorString()));
+                continue;
+            }
+            QVERIFY2(!ok, qPrintable(it.key() + ": parsed, expected a name error"));
+            QCOMPARE(p.errorString(), errors.first().toString());
+            /* Each diagnostic's message and where it points: the widget path
+             * and field ("owners"), as validate.py name_error_details()
+             * gives them (PR #78 review). */
+            QStringList diagnosed, owners;
+            for (const auto& d : p.diagnostics()) {
+                QVERIFY2(d.severity == YamlParser::Severity::Error, qPrintable(it.key()));
+                diagnosed << d.message;
+                owners << d.widgetKey + QLatin1Char('|') + d.field;
+            }
+            QStringList expected, expectedOwners;
+            for (const auto& e : errors)
+                expected << e.toString();
+            for (const auto& o : c.value(QStringLiteral("owners")).toArray()) {
+                const QJsonArray pair = o.toArray();
+                expectedOwners << pair.at(0).toString() + QLatin1Char('|') + pair.at(1).toString();
+            }
+            QCOMPARE(diagnosed, expected);
+            QCOMPARE(owners, expectedOwners);
+        }
+    }
+
 private:
     /* Every case of `group` in protocol_vectors.json: a null `error` must
      * parse, anything else must fail with exactly that error. */

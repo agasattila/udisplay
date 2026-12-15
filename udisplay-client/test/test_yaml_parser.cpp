@@ -2990,10 +2990,134 @@ private slots:
         QCOMPARE(right->widgetId, uint8_t(0x13));
     }
 
-    /* Only a key containing '.' (which the schema rejects) can still make
-     * two widgets resolve to one ID path — a hard parse failure, never two
-     * widgets sharing one protocol ID. */
-    void duplicateIdPath_dottedKey_failsParse()
+    /* Issue #75: every name that isn't lowercase snake_case is an Error
+     * diagnostic placed on the map that holds it (owning widget path +
+     * "widgets"/"items"/"style"); the first one is the error string. The
+     * exact text is pinned by name_pattern_fixtures
+     * (test_widget_id_golden_fixtures.cpp). */
+    void badNames_listedAsDiagnosticsOnTheirMap()
+    {
+        const char* yaml =
+            "style:\n"
+            "  Dark:\n"
+            "    text: \"#ffffff\"\n"
+            "widgets:\n"
+            "  panel:\n"
+            "    type: row\n"
+            "    widgets:\n"
+            "      Kid:\n"
+            "        type: led\n"
+            "  mode:\n"
+            "    type: dropdown\n"
+            "    items:\n"
+            "      auto: \"Auto\"\n"
+            "      Manual: \"Manual\"\n";
+        YamlParser p;
+        QList<WidgetDef> widgets;
+        QString name, version;
+        QVERIFY(!p.parse(yaml, widgets, name, version));
+        QVERIFY(widgets.isEmpty());
+        QVERIFY(p.errorString().startsWith(
+            QStringLiteral("line 2, column 3: theme name 'Dark' must be lowercase snake_case")));
+        const auto diags = p.diagnostics();
+        QCOMPARE(diags.size(), 3);
+        QCOMPARE(diags[0].widgetKey, QString());
+        QCOMPARE(diags[0].field, QStringLiteral("style"));
+        QCOMPARE(diags[1].widgetKey, QStringLiteral("panel"));
+        QCOMPARE(diags[1].field, QStringLiteral("widgets"));
+        QVERIFY(diags[1].message.contains(QStringLiteral("widget name 'Kid'")));
+        QCOMPARE(diags[2].widgetKey, QStringLiteral("mode"));
+        QCOMPARE(diags[2].field, QStringLiteral("items"));
+        QVERIFY(diags[2].message.contains(QStringLiteral("item name 'Manual'")));
+    }
+
+    /* A map of bad scalar entries (which don't count toward kMaxWidgets),
+     * aliased under many rows and a dropdown: each name is counted once as
+     * a widget and once as an item, never once per row. nameErrors() skips
+     * a map it already checked (NameWalk), so the walk stays linear; this
+     * pins the result, not the memory use. */
+    void badNames_aliasedMapCheckedOnce()
+    {
+        const int keys = 2000;
+        std::string yaml = "widgets:\n  r0:\n    type: row\n    widgets: &bad\n";
+        for (int i = 0; i < keys; ++i)
+            yaml += "      B" + std::to_string(i) + ": 0\n";
+        for (int r = 1; r < 200; ++r)
+            yaml += "  r" + std::to_string(r) + ":\n    type: row\n    widgets: *bad\n";
+        yaml += "  dd:\n    type: dropdown\n    items: *bad\n";
+        YamlParser p;
+        QList<WidgetDef> widgets;
+        QString name, version;
+        QVERIFY(!p.parse(QByteArray::fromStdString(yaml), widgets, name, version));
+        const auto diags = p.diagnostics();
+        QCOMPARE(diags.size(), 21);
+        /* B0 first as an item, then as a widget: one position, two kinds. */
+        QCOMPARE(diags[0].widgetKey, QStringLiteral("dd"));
+        QCOMPARE(diags[0].field, QStringLiteral("items"));
+        QCOMPARE(diags[1].widgetKey, QStringLiteral("r0"));
+        QCOMPARE(diags[1].field, QStringLiteral("widgets"));
+        QCOMPARE(diags.last().message,
+                 QStringLiteral("and %1 more bad names").arg(2 * keys - 20));
+        QCOMPARE(diags.last().widgetKey, QString());
+        QCOMPARE(diags.last().field, QString());
+    }
+
+    /* A device can send up to 1 MB of YAML (DeviceController's
+     * decompression cap) holding ~100k bad names, as entries that aren't
+     * maps never count toward kMaxWidgets. Placing each name used to scan
+     * the document from its start: quadratic, minutes of CPU on the GUI
+     * thread. Now the walk sorts the raw positions, keeps the first
+     * kMaxNameErrors and places only those, through one line index.
+     * Both shapes: every name on one line (flow map) and one per line. */
+    void badNames_manyNamesStayLinear_data()
+    {
+        QTest::addColumn<bool>("oneLine");
+        QTest::newRow("flow map, one line") << true;
+        QTest::newRow("block map, a line each") << false;
+    }
+    void badNames_manyNamesStayLinear()
+    {
+        QFETCH(bool, oneLine);
+        const int keys = 100000;
+        /* The same document with every name valid ("bad" for "Bad"): the
+         * same yaml-cpp work, which dominates, and no name errors. */
+        auto document = [&](const char* stem) {
+            std::string yaml = oneLine ? "widgets: {" : "widgets:\n";
+            for (int i = 0; i < keys; ++i) {
+                const std::string key = stem + std::to_string(i);
+                yaml += oneLine ? (i ? ", " : "") + key + ": 0" : "  " + key + ": 0\n";
+            }
+            if (oneLine) yaml += "}\n";
+            return QByteArray::fromStdString(yaml);
+        };
+        QList<WidgetDef> widgets;
+        QString name, version;
+        QElapsedTimer timer;
+        YamlParser baseline;
+        timer.start();
+        baseline.parse(document("bad"), widgets, name, version);
+        const qint64 baselineMs = timer.elapsed();
+        YamlParser p;
+        timer.restart();
+        QVERIFY(!p.parse(document("Bad"), widgets, name, version));
+        const qint64 ms = timer.elapsed();
+        qDebug("%d names: %lld ms valid, %lld ms bad", keys, baselineMs, ms);
+        /* Linear: about the baseline (measured 1.0x). Placing every name
+         * from the document's start took 26x (flow) and 7x (block). */
+        // gstack-timing-ok: relative to a same-size baseline parsed just before, 3x + 1 s slack; the regression it catches is 7-26x
+        QVERIFY2(ms < 3 * baselineMs + 1000, "name errors cost more than linear time");
+        const auto diags = p.diagnostics();
+        QCOMPARE(diags.size(), 21);
+        QCOMPARE(diags.last().message,
+                 QStringLiteral("and %1 more bad names").arg(keys - 20));
+    }
+
+    /* A key containing '.' could make two widgets resolve to one ID path
+     * (`a.b` beside container `a` with child `b`). The name check rejects
+     * it first (issue #75), so parse() never reaches its duplicate-ID-path
+     * backstop: a hard parse failure, never two widgets sharing one
+     * protocol ID. */
+    void dottedKey_rejectedAsName()
     {
         const char* yaml =
             "widgets:\n"
@@ -3008,7 +3132,10 @@ private slots:
         QList<WidgetDef> widgets;
         QString name, version;
         QVERIFY(!p.parse(yaml, widgets, name, version));
-        QVERIFY(p.errorString().contains(QStringLiteral("'a.b'")));
+        QCOMPARE(p.errorString(),
+                 QStringLiteral("line 7, column 3: widget name 'a.b' must be lowercase "
+                                "snake_case: a letter a-z, then letters a-z, digits or "
+                                "underscores"));
     }
 
     /* `namespace:` only shapes udisplay-gen's generated identifiers: wire

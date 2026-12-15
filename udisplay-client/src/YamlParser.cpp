@@ -7,10 +7,14 @@
 #include <yaml-cpp/eventhandler.h>
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <cstring>
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 #include <QRegularExpression>
 #include <QStringList>
 #include <QVariantList>
@@ -226,6 +230,45 @@ static const char* implicitKeyKind(const std::string& value)
     return nullptr;
 }
 
+/* Where each line of a YAML document starts, so a yaml-cpp Mark becomes
+ * "line L, column C: " as udisplay-gen (PyYAML) writes it. yaml-cpp
+ * counts columns in bytes, PyYAML in code points, so a multibyte
+ * character earlier on the line (`{Über: b, Bad: c}`) would shift the
+ * column; prefix() counts the UTF-8 lead bytes before it instead. A BOM,
+ * which neither counts, is skipped. Built once per document: finding the
+ * line is a lookup, not a scan from the start, so placing many marks stays
+ * linear (PR #78 review). */
+class SourceLines
+{
+public:
+    explicit SourceLines(const std::string& yaml) : m_yaml(yaml)
+    {
+        m_starts.push_back(yaml.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0);
+        for (size_t i = m_starts.front(); i < yaml.size(); ++i) {
+            if (yaml[i] == '\n') m_starts.push_back(i + 1);
+        }
+    }
+
+    std::string prefix(const YAML::Mark& mark) const
+    {
+        int column = mark.column;
+        if (mark.line >= 0 && static_cast<size_t>(mark.line) < m_starts.size()) {
+            const size_t start = m_starts[static_cast<size_t>(mark.line)];
+            const size_t end = std::min(m_yaml.size(),
+                                        start + static_cast<size_t>(mark.column));
+            column = 0;
+            for (size_t i = start; i < end; ++i)
+                column += (static_cast<unsigned char>(m_yaml[i]) & 0xC0) != 0x80 ? 1 : 0;
+        }
+        return "line " + std::to_string(mark.line + 1) + ", column "
+               + std::to_string(column + 1) + ": ";
+    }
+
+private:
+    const std::string& m_yaml;
+    std::vector<size_t> m_starts;
+};
+
 /* Walks yaml-cpp's event stream for the first mapping key that isn't a
  * plain string, throwing KeyError at it. Events visit every node once, so
  * aliases are never expanded and nothing recurses. */
@@ -233,6 +276,8 @@ class MappingKeyChecker : public YAML::EventHandler
 {
 public:
     struct KeyError { std::string message; };
+
+    explicit MappingKeyChecker(const std::string& yaml) : m_yaml(yaml) {}
 
     void OnDocumentStart(const YAML::Mark&) override {}
     void OnDocumentEnd() override {}
@@ -276,6 +321,7 @@ private:
      * node is a key, and its keys so far. */
     struct Frame { bool isMap; bool expectKey; std::set<std::string> keys; };
     std::vector<Frame> m_stack;
+    const std::string& m_yaml;
 
     bool expectingKey() const
     {
@@ -291,10 +337,9 @@ private:
         if (expectingKey())
             fail(mark, "mapping key is a mapping or sequence; keys must be strings");
     }
-    [[noreturn]] static void fail(const YAML::Mark& mark, const std::string& problem)
+    [[noreturn]] void fail(const YAML::Mark& mark, const std::string& problem) const
     {
-        throw KeyError{ "line " + std::to_string(mark.line + 1) + ", column "
-                        + std::to_string(mark.column + 1) + ": " + problem };
+        throw KeyError{ SourceLines(m_yaml).prefix(mark) + problem };
     }
     void checkScalarKey(const YAML::Mark& mark, const std::string& tag,
                         const std::string& value)
@@ -325,7 +370,7 @@ static std::string mappingKeyError(const std::string& yaml)
 {
     std::istringstream in(yaml);
     YAML::Parser parser(in);
-    MappingKeyChecker checker;
+    MappingKeyChecker checker(yaml);
     try {
         parser.HandleNextDocument(checker);
     } catch (const MappingKeyChecker::KeyError& e) {
@@ -350,6 +395,273 @@ static std::string widgetCountError(const std::string& path)
     return "widgets." + path + ": widget number " + std::to_string(kMaxWidgets + 1)
            + "; the maximum widget count is " + std::to_string(kMaxWidgets)
            + " (widget IDs 0x10-0xFF)";
+}
+
+/* At most this many name errors are listed; the rest are counted in one
+ * closing "and N more bad names" line (validate.py MAX_NAME_ERRORS). A
+ * device can send ~100k bad names (entries that aren't maps never count
+ * toward kMaxWidgets), and each would be a row in the diagnostics popup. */
+static constexpr size_t kMaxNameErrors = 20;
+
+/* A name longer than this many code points is shown cut short
+ * (validate.py MAX_SHOWN_NAME_LENGTH). */
+static constexpr size_t kMaxShownNameLength = 64;
+
+/* Characters a name error escapes as \uHHHH (\UHHHHHHHH past U+FFFF)
+ * although they're printable in YAML: C1 controls, and the format, line
+ * separator and bidirectional controls that would hide or reorder text in
+ * the message. A fixed list, not Unicode's Cf category, so that this
+ * client and validate.py _INVISIBLE agree without a Unicode table. */
+static bool isInvisible(uint32_t cp)
+{
+    static const std::array<std::pair<uint32_t, uint32_t>, 13> ranges{ {
+        { 0x0080, 0x009F }, { 0x00AD, 0x00AD }, { 0x061C, 0x061C },
+        { 0x180E, 0x180E }, { 0x200B, 0x200F }, { 0x2028, 0x202E },
+        { 0x2060, 0x2064 }, { 0x2066, 0x206F }, { 0xFEFF, 0xFEFF },
+        { 0xFFF9, 0xFFFB }, { 0xE0001, 0xE0001 }, { 0xE0020, 0xE007F },
+        { 0xD800, 0xDFFF },
+    } };
+    for (const auto& r : ranges) {
+        if (cp >= r.first && cp <= r.second) return true;
+    }
+    return false;
+}
+
+static void appendHex(std::string& out, uint32_t value, int digits)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (int shift = 4 * (digits - 1); shift >= 0; shift -= 4)
+        out += hex[(value >> shift) & 0xF];
+}
+
+/* Decodes the UTF-8 character at s[i], advancing i past it. A byte that
+ * doesn't start a complete sequence is returned as itself, marked
+ * `invalid`, so the caller escapes it as \xHH. */
+static uint32_t nextCodePoint(const std::string& s, size_t& i, bool& invalid)
+{
+    const auto c = static_cast<unsigned char>(s[i]);
+    const int extra = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1
+                    : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+    invalid = extra < 0 || i + static_cast<size_t>(extra) >= s.size();
+    if (!invalid) {
+        uint32_t cp = extra == 0 ? c : c & (0x3F >> extra);
+        for (int k = 1; k <= extra; ++k) {
+            const auto cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) { invalid = true; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!invalid) {
+            i += 1 + extra;
+            return cp;
+        }
+    }
+    ++i;
+    return c;
+}
+
+/* A name as name errors and their paths print it (validate.py
+ * _shown_name()): backslash and quote escaped as \\ and \', \n and \t,
+ * other ASCII controls as \xHH, isInvisible() characters as \uHHHH, so
+ * every shown name reads back as exactly one name and a "lamp\n" key
+ * doesn't split the message. Only the first kMaxShownNameLength code
+ * points are shown; `cut` says whether there were more. */
+static std::string shownName(const std::string& name, bool& cut)
+{
+    std::string out;
+    size_t shown = 0;
+    size_t i = 0;
+    while (i < name.size() && shown < kMaxShownNameLength) {
+        const size_t at = i;
+        bool invalid = false;
+        const uint32_t cp = nextCodePoint(name, i, invalid);
+        ++shown;
+        if (invalid) {
+            out += "\\x";
+            appendHex(out, cp, 2);
+        } else if (cp == '\\' || cp == '\'') {
+            out += '\\';
+            out += static_cast<char>(cp);
+        } else if (cp == '\n') {
+            out += "\\n";
+        } else if (cp == '\t') {
+            out += "\\t";
+        } else if (cp < 0x20 || cp == 0x7F) {
+            out += "\\x";
+            appendHex(out, cp, 2);
+        } else if (isInvisible(cp)) {
+            out += cp > 0xFFFF ? "\\U" : "\\u";
+            appendHex(out, cp, cp > 0xFFFF ? 8 : 4);
+        } else {
+            out.append(name, at, i - at);
+        }
+    }
+    cut = i < name.size();
+    return out;
+}
+
+/* `name` quoted for a message: 'name', or 'first 64 code points'...
+ * when cut short. Quotes inside are escaped, so the dots after the
+ * closing quote can't be part of the name. */
+static std::string quotedName(const std::string& name)
+{
+    bool cut = false;
+    const std::string shown = shownName(name, cut);
+    return "'" + shown + "'" + (cut ? "..." : "");
+}
+
+/* `name` as one segment of a diagnostic's widget path: shown the same
+ * way, a cut one ending in "...". */
+static std::string pathSegment(const std::string& name)
+{
+    bool cut = false;
+    const std::string shown = shownName(name, cut);
+    return cut ? shown + "..." : shown;
+}
+
+/* The schema's propertyNames pattern for every name map,
+ * ^[a-z][a-z0-9_]*$, matching the whole name (a trailing newline
+ * included). */
+static bool isSnakeCaseName(const std::string& name)
+{
+    if (name.empty() || name[0] < 'a' || name[0] > 'z') return false;
+    for (const char c : name) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+            return false;
+    }
+    return true;
+}
+
+/* One listed name error: udisplay-gen validate's text for it
+ * (validate.py name_errors()), and the map that holds it, for the
+ * diagnostics list. */
+struct NameError {
+    std::string message;
+    std::string owner;   // path of the widget whose map holds it ("" at top level)
+    const char* field;   // "widgets", "items" or "style"
+};
+
+/* nameErrors()'s result: the first kMaxNameErrors errors, in document
+ * order, and how many more there were. */
+struct NameReport {
+    std::vector<NameError> listed;
+    size_t omitted = 0;
+};
+
+/* A bad name as the walk finds it, before it is placed or worded: only
+ * the ones listed are (PR #78 review: placing each was a scan from the
+ * document's start, quadratic in the name count). Ordered by position, as
+ * validate.py orders them; at one position (a map aliased both as
+ * `widgets` and as `items`), by kind. */
+struct BadName {
+    YAML::Mark mark;
+    const char* kind;    // "widget", "item" or "theme"
+    std::string name;
+    size_t owner;        // index into NameWalk::owners
+    const char* field;
+    bool operator<(const BadName& o) const
+    {
+        if (mark.line != o.mark.line) return mark.line < o.mark.line;
+        if (mark.column != o.mark.column) return mark.column < o.mark.column;
+        return std::strcmp(kind, o.kind) < 0;
+    }
+};
+
+/* What nameErrors() walks: the maps it already checked, by node identity
+ * and kind, and what it found. An alias is the same node, so each map is
+ * checked (and walked) once however many aliases repeat it, as
+ * validate.py does by id(). There are at most a few hundred distinct maps
+ * (one per widget that is a mapping, past collectPaths()'s cap, plus items
+ * and style), so a linear search is enough. */
+struct NameWalk {
+    std::vector<std::pair<YAML::Node, std::string>> checked;
+    std::vector<std::string> owners;
+    std::vector<BadName> found;
+};
+
+/* Checks `map`'s keys; false if it isn't a map or was already checked. */
+static bool checkNames(const YAML::Node& map, const char* kind,
+                       const std::string& owner, const char* field, NameWalk& walk)
+{
+    if (!map.IsMap()) return false;
+    for (const auto& seen : walk.checked) {
+        if (seen.second == kind && seen.first.is(map)) return false;
+    }
+    walk.checked.emplace_back(map, kind);
+    walk.owners.push_back(owner);
+    for (auto it = map.begin(); it != map.end(); ++it) {
+        /* The name is copied, never kept as a YAML::Node: nameErrors()
+         * sorts BadNames by assignment, and YAML::Node's operator=
+         * rebinds the node it refers to (set_ref), rewriting the
+         * document's keys. */
+        const std::string& name = it->first.Scalar();
+        if (!isSnakeCaseName(name))
+            walk.found.push_back({ it->first.Mark(), kind, name,
+                                   walk.owners.size() - 1, field });
+    }
+    return true;
+}
+
+static void checkWidgetNames(const YAML::Node& widgets, const std::string& prefix,
+                             NameWalk& walk)
+{
+    if (!checkNames(widgets, "widget", prefix, "widgets", walk)) return;
+    for (auto it = widgets.begin(); it != widgets.end(); ++it) {
+        const YAML::Node w = it->second;
+        if (!w.IsMap()) continue;
+        const std::string key  = pathSegment(it->first.Scalar());
+        const std::string path = prefix.empty() ? key : prefix + "." + key;
+        if (w["widgets"])
+            checkWidgetNames(w["widgets"], path, walk);
+        const YAML::Node type = w["type"];
+        if (type && type.IsScalar()
+            && (type.Scalar() == "button-group" || type.Scalar() == "dropdown")
+            && w["items"])
+            checkNames(w["items"], "item", path, "items", walk);
+    }
+}
+
+/* Every name that isn't a lowercase snake_case identifier, in document
+ * order (issue #75): the first kMaxNameErrors worded, the rest counted.
+ * Names are the keys of the schema's six name maps: every `widgets:` map
+ * (top level, row/grid/section, button face, dpad), the `items:` of a
+ * button-group or dropdown, and the theme names under the top-level
+ * `style:`. Mirrors validate.py name_errors(), which reports the same
+ * text, verbatim, and the same owners (path segments shown as names are).
+ *
+ * Follows the same edges as collectPathsRecursive() (every `widgets:` map
+ * of a widget that is a mapping, whatever its type), so it runs only after
+ * that walk passed: it then recurses at most kMaxWidgetNestingDepth deep.
+ * A map an alias repeats is checked once (NameWalk), so its names are
+ * reported once and the walk is linear in the document's size, however
+ * many widgets an alias fans out to: entries that aren't maps never count
+ * toward kMaxWidgets. */
+static NameReport nameErrors(const YAML::Node& doc, const std::string& yaml)
+{
+    NameWalk walk;
+    checkWidgetNames(doc["widgets"], {}, walk);
+    if (doc["style"])
+        checkNames(doc["style"], "theme", {}, "style", walk);
+    NameReport report;
+    const size_t listed = std::min(walk.found.size(), kMaxNameErrors);
+    std::partial_sort(walk.found.begin(), walk.found.begin() + listed, walk.found.end());
+    const SourceLines lines(yaml);
+    for (size_t i = 0; i < listed; ++i) {
+        const BadName& b = walk.found[i];
+        report.listed.push_back({ lines.prefix(b.mark) + b.kind + " name "
+                                  + quotedName(b.name) + " must be lowercase "
+                                  "snake_case: a letter a-z, then letters a-z, digits "
+                                  "or underscores",
+                                  walk.owners[b.owner], b.field });
+    }
+    report.omitted = walk.found.size() - listed;
+    return report;
+}
+
+/* The line that closes a cut-short list of name errors
+ * (validate.py name_errors()). */
+static std::string omittedNamesLine(size_t omitted)
+{
+    return "and " + std::to_string(omitted) + " more bad name" + (omitted == 1 ? "" : "s");
 }
 
 /* Mirrors widget_ids.py's _collect(). Every widget map entry gets a path
@@ -1054,8 +1366,8 @@ bool YamlParser::parse(const QByteArray& yamlBytes,
     capabilitiesOut.clear();
     stylesOut.clear();
     YAML::Node doc;
+    const std::string yaml(yamlBytes.constData(), yamlBytes.size());
     try {
-        const std::string yaml(yamlBytes.constData(), yamlBytes.size());
         doc = YAML::Load(yaml);
 
         /* Before anything reads a key: a key that isn't a plain string
@@ -1106,6 +1418,19 @@ bool YamlParser::parse(const QByteArray& yamlBytes,
         m_error = qs(overLimit);
         return false;
     }
+    /* Names next, as udisplay-gen validate does: a name that isn't
+     * lowercase snake_case can't become a generated identifier (issue #75).
+     * The first is the error; the first kMaxNameErrors are listed as
+     * diagnostics, then one line counting the rest. */
+    const NameReport badNames = nameErrors(doc, yaml);
+    if (!badNames.listed.empty()) {
+        for (const NameError& e : badNames.listed)
+            diag(m_diagnostics, Severity::Error, e.owner, e.field, qs(e.message));
+        if (badNames.omitted)
+            diag(m_diagnostics, Severity::Error, {}, "", qs(omittedNamesLine(badNames.omitted)));
+        m_error = qs(badNames.listed.front().message);
+        return false;
+    }
     /* Name collisions are reported in declaration order (see
      * firstNameCollision()), so find one before sorting; the check itself
      * runs below, after the path-level ones. */
@@ -1113,10 +1438,11 @@ bool YamlParser::parse(const QByteArray& yamlBytes,
     auto entries = sortedPaths(std::move(declared));
     /* Duplicate id-paths: two widgets resolving to the same protocol ID.
      * Every parent's key is a segment of its children's paths, so valid
-     * YAML can't produce one; a key containing a dot (`a.b` next to a
-     * container `a` with a child `b`) still could, and idMap[e.path] =
-     * nextId++ below would then silently overwrite, cross-applying
-     * STATE_UPDATE messages between two unrelated widgets. entries is
+     * YAML can't produce one; only a key containing a dot (`a.b` next to a
+     * container `a` with a child `b`) could, and nameErrors() above now
+     * rejects that. Kept as a backstop: idMap[e.path] = nextId++ below
+     * would otherwise silently overwrite, cross-applying STATE_UPDATE
+     * messages between two unrelated widgets. entries is
      * sorted by path (see sortedPaths()), so adjacent duplicates catch
      * every collision in one pass. */
     for (size_t i = 1; i < entries.size(); ++i) {
