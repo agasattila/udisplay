@@ -397,6 +397,66 @@ static std::string widgetCountError(const std::string& path)
            + " (widget IDs 0x10-0xFF)";
 }
 
+/* udisplay-gen validate's error text for the first name map, in document
+ * order, whose value isn't a mapping (a list, a scalar or empty), or "" if
+ * there is none (validate.py map_shape_error(), issue #79). The name maps
+ * are the top-level `widgets:` and `style:`, every widget's `widgets:`, and
+ * a button-group's or dropdown's `items:`; the position is the key's, so an
+ * empty value has one too. Run it once the root is a mapping, every key a
+ * plain string and the widget limits checked (collectPaths()): it follows
+ * the same edges, plus dropdown items, and visits every widget an alias
+ * expands to. Nodes are only ever copy-constructed here, never assigned:
+ * Node::operator= would rewrite the document (set_ref). The column counts
+ * code points (SourceLines), as udisplay-gen's does. */
+static std::string mapShapeError(const YAML::Node& root, const std::string& yaml)
+{
+    struct Bad {
+        YAML::Mark mark;
+        std::string field;
+        bool operator<(const Bad& o) const
+        {
+            return std::tie(mark.line, mark.column, field)
+                 < std::tie(o.mark.line, o.mark.column, o.field);
+        }
+    };
+    std::vector<Bad> found;
+    const auto value = [&found](const YAML::Node& map, const std::string& field) {
+        for (auto it = map.begin(); it != map.end(); ++it) {
+            if (it->first.Scalar() != field) continue;
+            if (it->second.IsMap()) return YAML::Node(it->second);
+            found.push_back({ it->first.Mark(), field });
+            break;
+        }
+        return YAML::Node();
+    };
+
+    value(root, "style");
+    std::vector<YAML::Node> stack;
+    stack.push_back(value(root, "widgets"));
+    while (!stack.empty()) {
+        const YAML::Node widgets(stack.back());
+        stack.pop_back();
+        if (!widgets.IsMap()) continue;
+        for (auto it = widgets.begin(); it != widgets.end(); ++it) {
+            const YAML::Node widget(it->second);
+            if (!widget.IsMap()) continue;
+            std::string type;
+            if (widget["type"] && widget["type"].IsScalar())
+                type = widget["type"].Scalar();
+            stack.push_back(value(widget, "widgets"));
+            if (type == "button-group" || type == "dropdown")
+                value(widget, "items");
+        }
+    }
+    if (found.empty()) return {};
+    const Bad& first = *std::min_element(found.begin(), found.end());
+    const char* what = first.field == "widgets" ? "widget names to widgets"
+                     : first.field == "items"   ? "item names to items"
+                                                : "theme names to themes";
+    return SourceLines(yaml).prefix(first.mark) + "'" + first.field
+           + "' must be a mapping of " + what;
+}
+
 /* At most this many name errors are listed; the rest are counted in one
  * closing "and N more bad names" line (validate.py MAX_NAME_ERRORS). A
  * device can send ~100k bad names (entries that aren't maps never count
@@ -1403,21 +1463,28 @@ bool YamlParser::parse(const QByteArray& yamlBytes,
     else
         stylesOut[QStringLiteral("default")] = StyleToken{};
 
-    if (!doc["widgets"] || !doc["widgets"].IsMap()) {
+    /* Nesting depth and widget count first: every other walk over
+     * `widgets` recurses once per level and visits every widget an alias
+     * expands to; collectPaths() alone stops at the caps. Then a `widgets:`,
+     * `items:` or `style:` that isn't a mapping, which every later walk
+     * would skip silently; udisplay-gen reports both in this order. */
+    std::vector<PathEntry> declared;
+    std::string overLimit;
+    if (doc["widgets"] && doc["widgets"].IsMap()
+        && !collectPaths(doc["widgets"], declared, overLimit)) {
+        m_error = qs(overLimit);
+        return false;
+    }
+    const std::string shapeError = mapShapeError(doc, yaml);
+    if (!shapeError.empty()) {
+        m_error = qs(shapeError);
+        return false;
+    }
+    if (!doc["widgets"]) {
         m_error = QStringLiteral("Missing or invalid 'widgets' map");
         return false;
     }
     const YAML::Node& widgets = doc["widgets"];
-
-    /* Nesting depth and widget count first: every other walk over
-     * `widgets` recurses once per level and visits every widget an alias
-     * expands to; collectPaths() alone stops at the caps. */
-    std::vector<PathEntry> declared;
-    std::string overLimit;
-    if (!collectPaths(widgets, declared, overLimit)) {
-        m_error = qs(overLimit);
-        return false;
-    }
     /* Names next, as udisplay-gen validate does: a name that isn't
      * lowercase snake_case can't become a generated identifier (issue #75).
      * The first is the error; the first kMaxNameErrors are listed as
