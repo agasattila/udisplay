@@ -35,6 +35,9 @@ on:
   push:
     branches:
       - main
+      # Long-lived integration branches (#83: integration/ir-83): sub-issue
+      # PRs are checked on their own, this checks the branch after each merge.
+      - "integration/**"
     tags:
       - "v*"
   pull_request:
