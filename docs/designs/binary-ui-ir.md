@@ -6,6 +6,14 @@ Repo: agasattila/udisplay
 Status: APPROVED
 Mode: Builder
 
+> **IR format:** [`docs/ir.md`](../ir.md) and [`docs/ir.cddl`](../ir.cddl) are normative
+> since #85. The IR details below are the plan as approved on 2026-12-15; where they
+> differ from `docs/ir.md`, `docs/ir.md` wins. The main changes from the #85 review:
+> the IR carries only the attributes written in the YAML and the client owns the
+> defaults (fixed per `ir_version`), stylesheets are sparse token maps with their names
+> in the debug section, and the debug section holds each widget's own key, the dropdown
+> option keys and the stylesheet names (its presence is the design-mode flag).
+
 ## Problem Statement
 
 uDisplay interprets the UI YAML twice: in Python (`udisplay-gen`: `validate.py`,
@@ -196,14 +204,11 @@ from 1 before the encoder (3) lands.
   - Golden vectors cover a half-representable value (for example 1.0), NaN and ±Inf
     in an allowed field. Malformed vectors cover a non-finite value in a finite-only
     field.
-- **Styles:** each `styles` entry carries its name and a complete token set. The
-  generator resolves every token, including the built-in defaults and the `default`
-  stylesheet, so the client copies values and does not fill in defaults (today
-  `StyleToken`'s C++ defaults do that). A widget references its stylesheet by array
-  index. The decoder rebuilds the name-keyed `QMap<QString, StyleToken>` and the
-  per-widget style name from the index, so `availableStyles` and the cascade keep
-  working unchanged. `StyleToken`'s C++ defaults stay only for the UI shown before any
-  blob is loaded; styles from a blob never use them.
+- **Styles** (superseded by the #85 review; see `docs/ir.md` §5–6): each `styles` entry
+  is a sparse token map; names are only in the debug section. The client resolves
+  built-in defaults, then `default`, then the sheet's own tokens. The built-in token
+  colors are fixed per `ir_version`. A widget references its stylesheet by array
+  index, and the client selects stylesheets by index.
 - Define validation and limits: maximum widgets (240, IDs 0x10–0xFF), nesting depth
   (10), string length, decompressed size, per-field finite-only rules (see Floats), ID
   uniqueness, valid parent references, and unknown keys rejected. These are two layers.

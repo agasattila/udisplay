@@ -448,7 +448,9 @@ Device sets a runtime property of a widget. The override is applied immediately 
 
 ### RESET_PROPERTY (0x33) — device → client
 
-Device resets a widget property to its YAML-defined default. No value bytes.
+Device resets a widget property to its YAML-defined default: the attribute's value in
+the YAML, or the default of the blob's `ir_version` when the YAML doesn't set it (see
+`docs/ir.md` §4.1). No value bytes.
 
 ```
 [u8   0x33          ]  msg_type
@@ -467,6 +469,9 @@ Total: 3 bytes.
 | `0x03` | `MODE` | `uint8` (0=ro, 1=rw) | `text` only | Switch text field between display and input mode at runtime |
 | `0x04` | `STYLE` | `uint8` (widget-specific) | TBD | Change visual variant at runtime |
 | `0x05–0x0F` | Reserved | TBD | TBD | Event filters, label changes, etc. |
+
+Property codes 0x01–0x04 equal the IR FieldCodes of the same attributes
+(`docs/ir.md` §4.1), which carry each widget's initial value.
 | `0x10–0xFF` | User-defined | TBD | TBD | Future extension space |
 
 **Device firmware API (libudisplay):**
