@@ -1,0 +1,115 @@
+; uDisplay UI IR, ir_version 1. Schema for docs/ir.md (RFC 8610 CDDL).
+;
+; docs/ir.md is normative; this file is its machine-readable schema. pytest
+; validates the golden vectors and the encoder's output against it (#87).
+; Rules CDDL cannot express (layer 2 in docs/ir.md: finite slider values,
+; max > min, step > 0, unique wire IDs, existing style indexes, debug
+; cross-references, depth and widget-count limits, float width) are checked
+; in code.
+;
+; Codes in every namespace are stable and never reused. A removed code stays
+; reserved. A new code needs a new ir_version.
+
+ir = #6.55799(ir-root)                  ; self-describe tag d9 d9 f7 = the magic
+
+; ---- code namespaces, each starting at 0; codes are never reused ----
+; top-level keys
+ir-version = 0  ir-device = 1  ir-styles = 2  ir-widgets = 3  ir-debug = 4
+; device keys
+dev-name = 0  dev-version = 1  dev-description = 2
+; NodeKey
+n-type = 0  n-id = 1  n-children = 2  n-fields = 3
+; FieldCode; 1-4 are the system properties, equal to their SET_PROPERTY IDs
+f-label = 0         f-enabled = 1      f-visible = 2    f-mode = 3       f-style = 4
+f-flex = 5          f-align = 6        f-unit = 7       f-format = 8     f-display-style = 9
+f-color = 10        f-shape = 11       f-position = 12  f-min = 13       f-max = 14
+f-step = 15         f-placeholder = 16 f-maxlength = 17 f-items = 18     f-text = 19
+f-label-style = 20  f-text-align = 21  f-collapsible = 22  f-columns = 23  f-layout = 24
+; TokenCode
+t-background = 0  t-surface = 1  t-text = 2     t-text-muted = 3   t-text-heading = 4
+t-border = 5      t-line = 6     t-accent = 7   t-button = 8       t-button-text = 9
+t-led-on = 10     t-led-off = 11 t-led-border = 12
+t-success = 13    t-warning = 14 t-error = 15
+; debug keys
+dbg-keys = 0  dbg-options = 1  dbg-style-names = 2
+
+; ---- document ----
+ir-root = {
+  ir-version => 1,                      ; always the first key
+  ir-device => device,
+  ? ir-styles => [+ tokens],             ; position = STYLE index; 0 = default; absent: none declared
+  ir-widgets => [+ node],               ; declaration order
+  ? ir-debug => debug,                  ; only in blobs udisplay-gen serve builds
+}
+str255 = tstr .size (0..255)            ; UTF-8 byte length
+device = {dev-name => str255, ? dev-version => str255, ? dev-description => str255}
+
+; ---- stylesheets: only the tokens written in the YAML ----
+; index 0 is default; 1.. are the named sheets sorted by name (names: debug section)
+tokens = {
+  ? t-background => color, ? t-surface => color, ? t-text => color, ? t-text-muted => color,
+  ? t-text-heading => color, ? t-border => color, ? t-line => color, ? t-accent => color,
+  ? t-button => color, ? t-button-text => color, ? t-led-on => color, ? t-led-off => color,
+  ? t-led-border => color, ? t-success => color, ? t-warning => color, ? t-error => color,
+}
+color = tstr .regexp "#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|transparent"
+led-color = tstr .regexp "#[0-9a-fA-F]{6}"
+
+; ---- nodes ----
+widget-id = 16..255
+style-index = 0..254
+positive = 1..2147483647
+float-field = float16 / float32         ; NaN/Inf allowed here; finite-only is a layer 2 rule
+
+node = display / led / rgbled / button / button-group / slider / toggle / text-input /
+       dropdown / label / separator / section / row / grid / dpad
+face-node = display / led / rgbled / label / face-row / face-grid
+
+state = (? f-enabled => bool, ? f-visible => bool) ; initial ENABLED / VISIBLE, every widget
+placement = (? f-flex => positive, ? f-align => 0..2)
+common = (state, ? f-style => style-index, placement)   ; accepted by every widget
+
+display = {n-type => 0, n-id => widget-id, ? n-fields => {
+  ? f-label => str255, common, ? f-unit => str255, ? f-format => str255, ? f-display-style => 0..1}}
+led = {n-type => 1, n-id => widget-id, ? n-fields => {
+  ? f-label => str255, common, ? f-color => led-color}}
+rgbled = {n-type => 2, n-id => widget-id, ? n-fields => {? f-label => str255, common}}
+button = {n-type => 3, n-id => widget-id, ? n-children => [+ face-node], ? n-fields => {
+  ? f-label => str255, common, ? f-shape => 0..2, ? f-position => 0..4}}
+button-group = {n-type => 4, n-id => widget-id, n-children => [2* item], ? n-fields => {
+  ? f-label => str255, common, ? f-layout => 0}}
+slider = {n-type => 5, n-id => widget-id, n-fields => {
+  ? f-label => str255, common, ? f-unit => str255,
+  f-min => float-field, f-max => float-field, ? f-step => float-field}}
+toggle = {n-type => 6, n-id => widget-id, ? n-fields => {? f-label => str255, common}}
+text-input = {n-type => 7, n-id => widget-id, ? n-fields => {
+  ? f-label => str255, common, ? f-mode => 0..1, ? f-placeholder => str255, ? f-maxlength => 1..255,
+  ? f-text => str255}}                  ; initial text
+dropdown = {n-type => 8, n-id => widget-id, n-fields => {
+  ? f-label => str255, common, f-items => [2*256 str255]}}
+label = {n-type => 9, n-id => widget-id, n-fields => {
+  common, f-text => str255, ? f-label-style => 0..2, ? f-text-align => 0..3}}
+separator = {n-type => 10, n-id => widget-id, ? n-fields => {common}}
+section = {n-type => 11, n-id => widget-id, n-children => [+ node], ? n-fields => {
+  ? f-label => str255, common, ? f-collapsible => bool}}
+row = {n-type => 12, n-id => widget-id, n-children => [+ node], ? n-fields => {common}}
+grid = {n-type => 13, n-id => widget-id, n-children => [+ node], n-fields => {
+  common, f-columns => positive}}
+dpad = {n-type => 14, n-id => widget-id, n-children => [+ dpad-button], ? n-fields => {common}}
+item = {n-type => 15, n-id => widget-id, n-fields => {f-label => str255, state, ? f-style => style-index}}
+
+; a button inside a dpad must have a position
+dpad-button = {n-type => 3, n-id => widget-id, ? n-children => [+ face-node], n-fields => {
+  ? f-label => str255, common, ? f-shape => 0..2, f-position => 0..4}}
+; a row or grid on a button face has no style
+face-row = {n-type => 12, n-id => widget-id, n-children => [+ face-node], ? n-fields => {
+  state, placement}}
+face-grid = {n-type => 13, n-id => widget-id, n-children => [+ face-node], n-fields => {
+  state, placement, f-columns => positive}}
+
+; ---- debug section ----
+debug = {
+  dbg-keys => {+ widget-id => tstr},            ; wire ID => the widget's own YAML key
+  ? dbg-options => {+ widget-id => [2*256 tstr]}, ; dropdown wire ID => option keys, index order
+  ? dbg-style-names => {+ 1..254 => tstr},      ; STYLE index => stylesheet name
+}
